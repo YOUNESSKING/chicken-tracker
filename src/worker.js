@@ -39,10 +39,13 @@ function normalizeEmail(value) {
   return String(value || "").trim().toLowerCase();
 }
 __name(normalizeEmail, "normalizeEmail");
+// The ADMIN_EMAIL variable, when set in Cloudflare, replaces the built-in owner.
+var adminOverride = null;
+var ownerEmail = /* @__PURE__ */ __name(() => adminOverride || ADMIN_EMAIL, "ownerEmail");
 function authorize(identity, members, action) {
   if (!identity?.verified || !normalizeEmail(identity.email)) throw new Error("UNAUTHENTICATED");
   const email = normalizeEmail(identity.email);
-  if (email === ADMIN_EMAIL) return { email, name: identity.name || "\u064A\u0648\u0646\u0633", admin: true };
+  if (email === ownerEmail()) return { email, name: identity.name || "\u064A\u0648\u0646\u0633", admin: true };
   const member = members.find((m) => normalizeEmail(m.email) === email);
   const allowed = action === "open" ? ACTIONS.some((a) => member?.permissions?.[a] === true) : ACTIONS.includes(action) && member?.permissions?.[action] === true;
   if (!member || member.disabled || !allowed) throw new Error("FORBIDDEN");
@@ -54,7 +57,7 @@ function changeMember(identity, members, input) {
   if (!actor2.admin) throw new Error("FORBIDDEN");
   const email = normalizeEmail(input.email);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("INVALID_EMAIL");
-  if (email === ADMIN_EMAIL) throw new Error("OWNER_ACCESS_PROTECTED");
+  if (email === ownerEmail()) throw new Error("OWNER_ACCESS_PROTECTED");
   const name = String(input.name || "").trim();
   if (!name || name.length > 100) throw new Error("INVALID_NAME");
   const permissions = Object.fromEntries(ACTIONS.map((a) => [a, input.permissions?.[a] === true]));
@@ -1109,7 +1112,152 @@ async function googleToken(env) {
 }
 __name(googleToken, "googleToken");
 var sleep = /* @__PURE__ */ __name((ms) => new Promise((resolve) => setTimeout(resolve, ms)), "sleep");
+// ---------------------------------------------------------------------------
+// Data store. With the D1 setting data_source = 'd1', the app reads and writes
+// its farm data in the D1 table sheet_tabs (one row per tab, the same cells the
+// Google Sheet holds), and every write is queued in the table mirror and copied
+// to the Google Sheet in the background. The Sheet is then a copy for viewing,
+// printing and formulas. With 'sheet' (the default) everything goes to Google
+// as before. The rest of the app does not know which one is in use.
+// ---------------------------------------------------------------------------
+async function dataSource(env) {
+  if (!env.DB) return "sheet";
+  const r = await env.DB.prepare("SELECT value FROM settings WHERE name='data_source'").first();
+  return r?.value || "sheet";
+}
+__name(dataSource, "dataSource");
+var A1_RANGE = /^'((?:[^']|'')+)'!([A-Z]+)(\d+)(?::([A-Z]+)(\d+)?)?$/;
+function parseA1(range) {
+  const m = range.match(A1_RANGE);
+  if (!m) throw Error("SHEET_REQUEST_FAILED");
+  const col = /* @__PURE__ */ __name((s) => [...s].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1, "col");
+  const row = +m[3] - 1;
+  return { title: m[1].replace(/''/g, "'"), row, col: col(m[2]), endCol: m[4] ? col(m[4]) : col(m[2]), endRow: m[5] ? +m[5] - 1 : m[4] ? Infinity : row };
+}
+__name(parseA1, "parseA1");
+async function storeTabs(env) {
+  const rows = (await env.DB.prepare("SELECT title, sheet_id, rows FROM sheet_tabs").all()).results;
+  return new Map(rows.map((r) => [r.title, { sheetId: r.sheet_id, rows: JSON.parse(r.rows) }]));
+}
+__name(storeTabs, "storeTabs");
+var blank = /* @__PURE__ */ __name((v) => v === "" || v === null || v === void 0, "blank");
+// Answers a values:batchGet the way Google does: trailing empty cells and rows
+// are left out, empty rows in the middle stay (row positions matter).
+async function storeGet(env, params) {
+  const all = await storeTabs(env);
+  const valueRanges = params.getAll("ranges").map((range) => {
+    const r = parseA1(range), tab = all.get(r.title);
+    if (!tab) throw Error("SHEET_REQUEST_FAILED");
+    const values = tab.rows.slice(r.row, r.endRow + 1).map((row) => {
+      const cells = (row || []).slice(r.col, r.endCol + 1).map((v) => v ?? "");
+      while (cells.length && blank(cells[cells.length - 1])) cells.pop();
+      return cells;
+    });
+    while (values.length && !values[values.length - 1].length) values.pop();
+    return { range, values };
+  });
+  return { valueRanges };
+}
+__name(storeGet, "storeGet");
+async function storeMeta(env) {
+  const all = await storeTabs(env);
+  return { sheets: [...all].map(([title, t]) => ({ properties: { title, sheetId: t.sheetId } })) };
+}
+__name(storeMeta, "storeMeta");
+// Saves the cells the app wrote (before any layout routing) in D1, and queues
+// what Google should receive, in one D1 transaction.
+async function storeWrite(env, ranges, googleData) {
+  const all = await storeTabs(env), touched = /* @__PURE__ */ new Set();
+  for (const { range, values } of ranges) {
+    const r = parseA1(range), tab = all.get(r.title);
+    if (!tab) throw Error("SHEET_REQUEST_FAILED");
+    values.forEach((vals, i) => {
+      const row = tab.rows[r.row + i] ??= [];
+      vals.forEach((v, j) => row[r.col + j] = v ?? "");
+    });
+    touched.add(r.title);
+  }
+  // Fill any gaps the writes left, so the stored tab has no null cells.
+  for (const t of [...touched].map((title) => all.get(title))) for (let i = 0; i < t.rows.length; i++) {
+    t.rows[i] ??= [];
+    for (let j = 0; j < t.rows[i].length; j++) t.rows[i][j] ??= "";
+  }
+  const statements = [...touched].map((title) => env.DB.prepare("UPDATE sheet_tabs SET rows=? WHERE title=?").bind(JSON.stringify(all.get(title).rows), title));
+  statements.push(env.DB.prepare("INSERT INTO mirror(spreadsheet,body,at) VALUES(?,?,?)").bind(env.GOOGLE_SHEET_ID || SHEET, JSON.stringify(googleData), (/* @__PURE__ */ new Date()).toISOString()));
+  await env.DB.batch(statements);
+}
+__name(storeWrite, "storeWrite");
 async function sheets(env, path, method = "GET", body) {
+  if (env.__google || await dataSource(env) !== "d1") return googleSheets(env, path, method, body);
+  if (method === "GET" && (path === "?fields=sheets.properties.title" || path === "?fields=sheets.properties(title,sheetId)")) return storeMeta(env);
+  if (method === "GET" && path.startsWith("/values:batchGet?")) return storeGet(env, new URLSearchParams(path.slice("/values:batchGet?".length)));
+  if (path === "/values:batchUpdate") throw Error("STORE_WRITE_BYPASS");
+  // Layout and formatting changes (new tabs, the exported report) go to Google.
+  const result = await googleSheets(env, path, method, body);
+  for (const reply of result.replies || []) {
+    const p = reply.addSheet?.properties;
+    if (p) await env.DB.prepare("INSERT OR IGNORE INTO sheet_tabs(title,sheet_id,rows) VALUES(?,?,'[]')").bind(p.title, p.sheetId).run();
+  }
+  return result;
+}
+__name(sheets, "sheets");
+// One-time copy of the whole Google Sheet into D1, then D1 becomes the source.
+async function importSheetToStore(env) {
+  const google = { ...env, __google: true };
+  const meta = await sheets(google, "?fields=sheets.properties(title,sheetId)");
+  const props = meta.sheets.map((s) => s.properties);
+  const params = new URLSearchParams({ valueRenderOption: "UNFORMATTED_VALUE", dateTimeRenderOption: "SERIAL_NUMBER" });
+  props.forEach((p) => params.append("ranges", quoted(p.title)));
+  const result = await sheets(google, "/values:batchGet?" + params);
+  const now = (/* @__PURE__ */ new Date()).toISOString(), statements = [env.DB.prepare("DELETE FROM sheet_tabs")];
+  let rows = 0;
+  props.forEach((p, i) => {
+    const values = result.valueRanges[i]?.values || [];
+    rows += values.length;
+    statements.push(env.DB.prepare("INSERT INTO sheet_tabs(title,sheet_id,rows) VALUES(?,?,?)").bind(p.title, p.sheetId, JSON.stringify(values)));
+  });
+  statements.push(env.DB.prepare("INSERT INTO settings VALUES('data_source','d1') ON CONFLICT(name) DO UPDATE SET value=excluded.value"));
+  statements.push(env.DB.prepare("INSERT INTO settings VALUES('imported_at',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value").bind(now));
+  await env.DB.batch(statements);
+  return { tabs: props.length, rows };
+}
+__name(importSheetToStore, "importSheetToStore");
+// Copies queued writes to Google, oldest first. Safe to call often: it does
+// nothing when the queue is empty or another copy is already running.
+async function flushMirror(env) {
+  if (!await env.DB.prepare("SELECT seq FROM mirror WHERE state='pending' LIMIT 1").first()) return;
+  let token;
+  try {
+    token = await acquire(env.DB, "mirror");
+  } catch {
+    return;
+  }
+  try {
+    const rows = (await env.DB.prepare("SELECT * FROM mirror WHERE state='pending' ORDER BY seq LIMIT 10").all()).results;
+    for (const row of rows) {
+      try {
+        await googleSheets({ ...env, GOOGLE_SHEET_ID: row.spreadsheet }, "/values:batchUpdate", "POST", { valueInputOption: "RAW", data: JSON.parse(row.body) });
+        await env.DB.prepare("DELETE FROM mirror WHERE seq=?").bind(row.seq).run();
+      } catch (e) {
+        const message = String(e.message || e), permanent = PERMANENT_ERRORS.has(message);
+        await env.DB.prepare("UPDATE mirror SET attempts=attempts+1,last_error=?,state=? WHERE seq=?").bind(message, permanent ? "failed" : "pending", row.seq).run();
+        if (!permanent) return;
+      }
+    }
+  } finally {
+    await release(env.DB, token, "mirror");
+  }
+}
+__name(flushMirror, "flushMirror");
+async function dataSourceStatus(env) {
+  const get = /* @__PURE__ */ __name(async (sql) => await env.DB.prepare(sql).first(), "get");
+  const counts = await get("SELECT sum(state='pending') AS pending, sum(state='failed') AS failed FROM mirror");
+  const problem = await get("SELECT last_error, at FROM mirror WHERE last_error IS NOT NULL ORDER BY seq DESC LIMIT 1");
+  const imported = await get("SELECT value FROM settings WHERE name='imported_at'");
+  return { source: await dataSource(env), pending: counts?.pending || 0, failed: counts?.failed || 0, lastError: problem?.last_error || null, importedAt: imported?.value || null };
+}
+__name(dataSourceStatus, "dataSourceStatus");
+async function googleSheets(env, path, method = "GET", body) {
   const token = await googleToken(env);
   // Google's per-minute quota and brief outages clear up on their own, so
   // retry those a couple of times before giving up.
@@ -1124,7 +1272,7 @@ async function sheets(env, path, method = "GET", body) {
     return result;
   }
 }
-__name(sheets, "sheets");
+__name(googleSheets, "googleSheets");
 function dateColumns(labels) {
   return labels.map((l, i) => ["Lease start", "Lease end", "Effective date", "Start", "End", "Date", "Week ending", "Arrival", "Recorded at", "From", "Through"].includes(l) ? i : -1).filter((i) => i >= 0);
 }
@@ -1187,7 +1335,8 @@ __name(sheetReportOptions, "sheetReportOptions");
 async function writeSheet(env, ranges) {
   if (!ranges.length) return;
   const data = env.SHEET_MODEL_VERSION === "2" ? routeFreshWrites(ranges) : ranges;
-  return sheets(env, "/values:batchUpdate", "POST", { valueInputOption: "RAW", data });
+  if (!env.__google && await dataSource(env) === "d1") return storeWrite(env, ranges, data);
+  return googleSheets(env, "/values:batchUpdate", "POST", { valueInputOption: "RAW", data });
 }
 __name(writeSheet, "writeSheet");
 var FRESH_SETTINGS = "\u0625\u0639\u062F\u0627\u062F\u0627\u062A \u0627\u0644\u0645\u0632\u0631\u0639\u0629";
@@ -1524,7 +1673,7 @@ body:not(.auth-screen):not(.workspace-screen) main{padding-bottom:max(16px,env(s
 <nav id="groups" class="section-tabs" aria-label="Sections"></nav>
 <section id="entryPanel"><h2 class="section-title" id="sectionTitle"></h2><p class="section-desc" id="sectionDesc"></p><div id="editingBanner" class="hidden"><strong data-t="editing"></strong><button id="cancelEdit" type="button" data-t="cancelEdit"></button></div><form id="entry"><div class="types" id="types"></div><div class="context-grid"><div><label for="farm" data-t="farm"></label><select id="farm" required></select></div><div id="roundBox"><label for="round" data-t="round"></label><select id="round"></select></div></div><div id="roundNotice" class="hidden"></div><div id="fields"></div><details><summary data-t="notes"></summary><label class="hidden" for="notes" data-t="notes"></label><textarea id="notes" maxlength="1000" aria-label="Notes / \u0645\u0644\u0627\u062D\u0638\u0627\u062A"></textarea></details><button class="primary" id="save" type="submit" data-t="save"></button></form><p id="error" role="alert"></p></section>
 <section id="historyPanel" class="hidden"><h2 class="section-title" data-t="recent"></h2><p class="section-desc" data-t="recentDesc"></p><button id="refreshRecent" type="button" data-t="refreshRecent"></button><div id="recentItems" aria-live="polite"></div></section>
-<section id="expenseBrief"><h2>\u0645\u0644\u062E\u0635 \u0627\u0644\u0645\u0635\u0627\u0631\u064A\u0641 / Expense summary</h2><label for="expenseScope">\u0627\u0644\u0641\u062A\u0631\u0629 / Scope</label><select id="expenseScope"><option value="all">\u0643\u0644 \u0627\u0644\u062A\u0627\u0631\u064A\u062E / All history</option></select><div id="expenseNumbers"></div><small>\u0645\u062C\u0645\u0648\u0639 \u0627\u0644\u0645\u0635\u0627\u0631\u064A\u0641 \u0648\u0627\u0644\u0645\u0643\u0627\u0641\u0622\u062A \u0648\u0627\u0644\u0645\u0639\u062F\u0627\u062A \u0627\u0644\u0645\u0633\u062C\u0644\u0629. \u0627\u0644\u0643\u0631\u0627\u0621 \u0648\u0627\u0644\u0623\u062C\u0648\u0631 \u0627\u0644\u064A\u0648\u0645\u064A\u0629 \u0641\u064A \u0627\u0644\u062A\u0642\u0631\u064A\u0631.</small></section><section id="adminPanel" class="hidden"><h2>\u0625\u062F\u0627\u0631\u0629 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645\u064A\u0646 / User permissions</h2><p>\u0623\u0636\u0641 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645\u064A\u0646 \u0648\u062D\u062F\u062F \u0635\u0644\u0627\u062D\u064A\u0629 \u0643\u0644 \u0634\u062E\u0635. \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0645\u062D\u0645\u064A.</p><div id="members"></div><details id="memberEditor"><summary id="addPersonLabel">\u0625\u0636\u0627\u0641\u0629 \u0634\u062E\u0635 / Add person</summary><button id="newPerson" type="button">\u0625\u0636\u0627\u0641\u0629 \u0634\u062E\u0635 \u062C\u062F\u064A\u062F / New person</button><form id="memberForm"><label for="memberName">\u0627\u0644\u0627\u0633\u0645 / Name</label><input id="memberName" required maxlength="100"><label for="memberEmail">\u0627\u0644\u0628\u0631\u064A\u062F / Email</label><input id="memberEmail" type="email" required><div id="permissionFields"></div><label><input type="checkbox" id="memberDisabled" style="width:auto;min-height:auto"> \u0625\u064A\u0642\u0627\u0641 \u0627\u0644\u062D\u0633\u0627\u0628 / Disable account</label><button class="primary">\u062D\u0641\u0638 \u0627\u0644\u0635\u0644\u0627\u062D\u064A\u0627\u062A / Save permissions</button></form></details><p id="adminStatus" role="status"></p><details><summary>\u0633\u062C\u0644 \u0627\u0644\u062A\u063A\u064A\u064A\u0631\u0627\u062A / Activity history</summary><button id="loadAudit" type="button">\u0639\u0631\u0636 \u0627\u0644\u0633\u062C\u0644 / Show history</button><div id="auditList"></div></details><details><summary>\u0627\u0644\u0645\u062D\u0630\u0648\u0641\u0627\u062A / Deleted records</summary><button id="loadTrash" type="button">\u0639\u0631\u0636 \u0627\u0644\u0645\u062D\u0630\u0648\u0641\u0627\u062A / Show deleted records</button><div id="trashList"></div></details></section><section id="reportPanel" class="hidden"><h2>\u062A\u0642\u0631\u064A\u0631 \u0627\u0644\u0645\u0632\u0631\u0639\u0629 / Farm report</h2><div class="report-modes"><button id="reportOverview" type="button">\u0646\u0638\u0631\u0629 \u0634\u0627\u0645\u0644\u0629 / Overview</button><button id="reportCustomize" type="button">\u062A\u062E\u0635\u064A\u0635 / Customize</button></div><p id="reportModeHint"></p><form id="reportForm"><label>\u0627\u0644\u0645\u0632\u0631\u0639\u0629 / Farm<select id="reportFarm" required></select></label><label>\u0627\u0644\u0646\u0637\u0627\u0642 / Scope<select id="reportScope"><option>\u0643\u0644 \u0627\u0644\u0645\u0632\u0631\u0639\u0629</option></select></label><label><input id="includeRent" type="checkbox" checked style="width:auto;min-height:auto"> \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0643\u0631\u0627\u0621 / Include rent</label><label>\u0627\u0644\u0643\u0631\u0627\u0621: \u0645\u0646 / Rent from<input id="rentFrom" type="date"></label><label>\u0627\u0644\u0643\u0631\u0627\u0621: \u0625\u0644\u0649 / Rent through<input id="rentThrough" type="date"></label><label>\u0642\u0633\u0645\u0629 \u0627\u0644\u0643\u0631\u0627\u0621 \u0639\u0644\u0649 / Divide rent by<select id="rentDivisor"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></label><label><input id="includeWages" type="checkbox" checked style="width:auto;min-height:auto"> \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0623\u062C\u0648\u0631 / Include wages</label><label>\u0627\u0644\u0623\u062C\u0648\u0631: \u0645\u0646 / Wages from<input id="wageFrom" type="date"></label><label>\u0627\u0644\u0623\u062C\u0648\u0631: \u0625\u0644\u0649 / Wages through<input id="wageThrough" type="date"></label><label><input id="includeEquipment" type="checkbox" checked style="width:auto;min-height:auto"> \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0645\u0639\u062F\u0627\u062A / Include equipment</label><label>\u0637\u0631\u064A\u0642\u0629 \u0627\u0644\u0645\u0639\u062F\u0627\u062A / Equipment method<select id="equipmentMode"><option>\u0642\u0633\u0645\u0629 \u0639\u0644\u0649 \u0639\u062F\u062F</option><option>\u0627\u0644\u0645\u0628\u0644\u063A \u0643\u0627\u0645\u0644\u0627\u064B</option><option>\u0627\u0644\u062A\u0648\u0632\u064A\u0639 \u0627\u0644\u0623\u0633\u0627\u0633\u064A</option></select></label><label>\u0639\u062F\u062F \u0627\u0644\u0642\u0633\u0645\u0629 / Divisor<input id="equipmentDivisor" type="number" min="1" step="1" value="5"></label><button class="primary">\u0625\u0639\u062F\u0627\u062F \u0627\u0644\u062A\u0642\u0631\u064A\u0631 / Generate report</button></form><p id="reportError" role="alert"></p><div id="reportResult"></div><button id="printReport" class="hidden" type="button">\u0637\u0628\u0627\u0639\u0629 / Print</button></section><section class="queue-panel"><details id="queueDetails"><summary id="queueLabel"></summary><div id="queueItems" class="queue"></div><button id="sync" type="button" data-t="sync"></button><small id="queueHint"></small></details></section><footer><a id="reportSettings" target="_blank" rel="noopener" data-t="openReportSettings"></a><a id="report" target="_blank" rel="noopener" data-t="openReport"></a><a id="sheet" target="_blank" rel="noopener" data-t="openSheet"></a><details><summary data-t="help"></summary><small id="offlineHint"></small><p id="foot"></p></details></footer>
+<section id="expenseBrief"><h2>\u0645\u0644\u062E\u0635 \u0627\u0644\u0645\u0635\u0627\u0631\u064A\u0641 / Expense summary</h2><label for="expenseScope">\u0627\u0644\u0641\u062A\u0631\u0629 / Scope</label><select id="expenseScope"><option value="all">\u0643\u0644 \u0627\u0644\u062A\u0627\u0631\u064A\u062E / All history</option></select><div id="expenseNumbers"></div><small>\u0645\u062C\u0645\u0648\u0639 \u0627\u0644\u0645\u0635\u0627\u0631\u064A\u0641 \u0648\u0627\u0644\u0645\u0643\u0627\u0641\u0622\u062A \u0648\u0627\u0644\u0645\u0639\u062F\u0627\u062A \u0627\u0644\u0645\u0633\u062C\u0644\u0629. \u0627\u0644\u0643\u0631\u0627\u0621 \u0648\u0627\u0644\u0623\u062C\u0648\u0631 \u0627\u0644\u064A\u0648\u0645\u064A\u0629 \u0641\u064A \u0627\u0644\u062A\u0642\u0631\u064A\u0631.</small></section><section id="adminPanel" class="hidden"><h2>\u0625\u062F\u0627\u0631\u0629 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645\u064A\u0646 / User permissions</h2><p>\u0623\u0636\u0641 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645\u064A\u0646 \u0648\u062D\u062F\u062F \u0635\u0644\u0627\u062D\u064A\u0629 \u0643\u0644 \u0634\u062E\u0635. \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0645\u062D\u0645\u064A.</p><div id="members"></div><details id="memberEditor"><summary id="addPersonLabel">\u0625\u0636\u0627\u0641\u0629 \u0634\u062E\u0635 / Add person</summary><button id="newPerson" type="button">\u0625\u0636\u0627\u0641\u0629 \u0634\u062E\u0635 \u062C\u062F\u064A\u062F / New person</button><form id="memberForm"><label for="memberName">\u0627\u0644\u0627\u0633\u0645 / Name</label><input id="memberName" required maxlength="100"><label for="memberEmail">\u0627\u0644\u0628\u0631\u064A\u062F / Email</label><input id="memberEmail" type="email" required><div id="permissionFields"></div><label><input type="checkbox" id="memberDisabled" style="width:auto;min-height:auto"> \u0625\u064A\u0642\u0627\u0641 \u0627\u0644\u062D\u0633\u0627\u0628 / Disable account</label><button class="primary">\u062D\u0641\u0638 \u0627\u0644\u0635\u0644\u0627\u062D\u064A\u0627\u062A / Save permissions</button></form></details><p id="adminStatus" role="status"></p><details><summary>\u0633\u062C\u0644 \u0627\u0644\u062A\u063A\u064A\u064A\u0631\u0627\u062A / Activity history</summary><button id="loadAudit" type="button">\u0639\u0631\u0636 \u0627\u0644\u0633\u062C\u0644 / Show history</button><div id="auditList"></div></details><details><summary>\u0627\u0644\u0645\u062D\u0630\u0648\u0641\u0627\u062A / Deleted records</summary><button id="loadTrash" type="button">\u0639\u0631\u0636 \u0627\u0644\u0645\u062D\u0630\u0648\u0641\u0627\u062A / Show deleted records</button><div id="trashList"></div></details><details id="dataSourcePanel"><summary>قاعدة البيانات / Database</summary><p id="dataSourceInfo" style="white-space:pre-line"></p><button id="loadDataSource" type="button">عرض الحالة / Show status</button><button id="useD1" type="button" class="hidden">نقل البيانات إلى قاعدة البيانات / Move data to the database</button><button id="useSheet" type="button" class="hidden">الرجوع إلى Google Sheet / Go back to Google Sheet</button><button id="retryMirror" type="button" class="hidden">إعادة النسخ إلى الجدول / Retry copying to the sheet</button></details></section><section id="reportPanel" class="hidden"><h2>\u062A\u0642\u0631\u064A\u0631 \u0627\u0644\u0645\u0632\u0631\u0639\u0629 / Farm report</h2><div class="report-modes"><button id="reportOverview" type="button">\u0646\u0638\u0631\u0629 \u0634\u0627\u0645\u0644\u0629 / Overview</button><button id="reportCustomize" type="button">\u062A\u062E\u0635\u064A\u0635 / Customize</button></div><p id="reportModeHint"></p><form id="reportForm"><label>\u0627\u0644\u0645\u0632\u0631\u0639\u0629 / Farm<select id="reportFarm" required></select></label><label>\u0627\u0644\u0646\u0637\u0627\u0642 / Scope<select id="reportScope"><option>\u0643\u0644 \u0627\u0644\u0645\u0632\u0631\u0639\u0629</option></select></label><label><input id="includeRent" type="checkbox" checked style="width:auto;min-height:auto"> \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0643\u0631\u0627\u0621 / Include rent</label><label>\u0627\u0644\u0643\u0631\u0627\u0621: \u0645\u0646 / Rent from<input id="rentFrom" type="date"></label><label>\u0627\u0644\u0643\u0631\u0627\u0621: \u0625\u0644\u0649 / Rent through<input id="rentThrough" type="date"></label><label>\u0642\u0633\u0645\u0629 \u0627\u0644\u0643\u0631\u0627\u0621 \u0639\u0644\u0649 / Divide rent by<select id="rentDivisor"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></label><label><input id="includeWages" type="checkbox" checked style="width:auto;min-height:auto"> \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0623\u062C\u0648\u0631 / Include wages</label><label>\u0627\u0644\u0623\u062C\u0648\u0631: \u0645\u0646 / Wages from<input id="wageFrom" type="date"></label><label>\u0627\u0644\u0623\u062C\u0648\u0631: \u0625\u0644\u0649 / Wages through<input id="wageThrough" type="date"></label><label><input id="includeEquipment" type="checkbox" checked style="width:auto;min-height:auto"> \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0645\u0639\u062F\u0627\u062A / Include equipment</label><label>\u0637\u0631\u064A\u0642\u0629 \u0627\u0644\u0645\u0639\u062F\u0627\u062A / Equipment method<select id="equipmentMode"><option>\u0642\u0633\u0645\u0629 \u0639\u0644\u0649 \u0639\u062F\u062F</option><option>\u0627\u0644\u0645\u0628\u0644\u063A \u0643\u0627\u0645\u0644\u0627\u064B</option><option>\u0627\u0644\u062A\u0648\u0632\u064A\u0639 \u0627\u0644\u0623\u0633\u0627\u0633\u064A</option></select></label><label>\u0639\u062F\u062F \u0627\u0644\u0642\u0633\u0645\u0629 / Divisor<input id="equipmentDivisor" type="number" min="1" step="1" value="5"></label><button class="primary">\u0625\u0639\u062F\u0627\u062F \u0627\u0644\u062A\u0642\u0631\u064A\u0631 / Generate report</button></form><p id="reportError" role="alert"></p><div id="reportResult"></div><button id="printReport" class="hidden" type="button">\u0637\u0628\u0627\u0639\u0629 / Print</button></section><section class="queue-panel"><details id="queueDetails"><summary id="queueLabel"></summary><div id="queueItems" class="queue"></div><button id="sync" type="button" data-t="sync"></button><small id="queueHint"></small></details></section><footer><a id="reportSettings" target="_blank" rel="noopener" data-t="openReportSettings"></a><a id="report" target="_blank" rel="noopener" data-t="openReport"></a><a id="sheet" target="_blank" rel="noopener" data-t="openSheet"></a><details><summary data-t="help"></summary><small id="offlineHint"></small><p id="foot"></p></details></footer>
 </main><script>
 const TEXT={en:{title:'Broiler round tracker',intro:'Quick entries at the farm. Results and charts live in Google Sheets.',farm:'Farm',round:'Round',notes:'Notes (optional)',save:'Save entry',sync:'Sync pending entries',openSheet:'Open Google Sheets \u2197',expense:'Expense',mortality:'Weekly deaths',sale:'Sale',equipment:'Equipment',start:'Start new round',close:'Close round',date:'Date',category:'Category',label:'Custom expense name',quantity:'Quantity (kg for feed)',amount:'Amount (MAD)',deaths:'Deaths this week',birds:'Birds sold',weight:'Total live weight (kg)',item:'Equipment item',chicks:'Chicks placed',choose:'Choose\u2026',loading:'Loading your farm\u2026',ready:'Ready for a new entry',queued:'Saved on this device. Pending sync.',saved:'Saved to Google Sheets.',pending:'Pending entries',offline:'If the connection fails, entries stay on this device until synced. Keep this page open for offline use.',queueHint:'Retry blocked entries after correcting the data in Sheets. Pending entries stay on this browser; do not clear browser storage.',foot:'Rent + salaries: monthly \xD7 12 \xF7 365. Round days include start and end. Waiting costs accrue through today.',empty:'Add your farm and partners in Sheets first, then reload this page. See the setup guide.',demo:'PREVIEW \u2022 Sample farm. Entries are kept locally, not sent to Google.',closeHint:'Close only after the final birds have been sold. Check pending entries first.',fail:'Could not load Google Sheets. Cached choices remain available.',clear:'Remove',confirm:'Remove this pending entry?',nothing:'No pending entries.',required:'Please check the required fields.'},ar:{title:'\u062A\u062A\u0628\u0639 \u062F\u0648\u0631\u0627\u062A \u0627\u0644\u062F\u062C\u0627\u062C',intro:'\u062A\u0633\u062C\u064A\u0644 \u0633\u0631\u064A\u0639 \u0645\u0646 \u0627\u0644\u0645\u0632\u0631\u0639\u0629. \u0627\u0644\u0646\u062A\u0627\u0626\u062C \u0648\u0627\u0644\u0631\u0633\u0648\u0645 \u0627\u0644\u0628\u064A\u0627\u0646\u064A\u0629 \u0641\u064A Google Sheets.',farm:'\u0627\u0644\u0645\u0632\u0631\u0639\u0629',round:'\u0627\u0644\u062F\u0648\u0631\u0629',notes:'\u0645\u0644\u0627\u062D\u0638\u0627\u062A (\u0627\u062E\u062A\u064A\u0627\u0631\u064A)',save:'\u062D\u0641\u0638 \u0627\u0644\u062A\u0633\u062C\u064A\u0644',sync:'\u0645\u0632\u0627\u0645\u0646\u0629 \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0627\u0644\u0645\u0639\u0644\u0642\u0629',openSheet:'\u0641\u062A\u062D Google Sheets \u2197',expense:'\u0645\u0635\u0631\u0648\u0641',mortality:'\u0627\u0644\u0646\u0641\u0648\u0642 \u0627\u0644\u0623\u0633\u0628\u0648\u0639\u064A',sale:'\u0628\u064A\u0639',equipment:'\u0645\u0639\u062F\u0627\u062A',start:'\u0628\u062F\u0621 \u062F\u0648\u0631\u0629 \u062C\u062F\u064A\u062F\u0629',close:'\u0625\u063A\u0644\u0627\u0642 \u0627\u0644\u062F\u0648\u0631\u0629',date:'\u0627\u0644\u062A\u0627\u0631\u064A\u062E',category:'\u0627\u0644\u0641\u0626\u0629',label:'\u0627\u0633\u0645 \u0627\u0644\u0645\u0635\u0631\u0648\u0641 \u0627\u0644\u0645\u062E\u0635\u0635',quantity:'\u0627\u0644\u0643\u0645\u064A\u0629 (\u0643\u063A \u0644\u0644\u0639\u0644\u0641)',amount:'\u0627\u0644\u0645\u0628\u0644\u063A (\u062F\u0631\u0647\u0645)',deaths:'\u0639\u062F\u062F \u0627\u0644\u0646\u0627\u0641\u0642 \u0647\u0630\u0627 \u0627\u0644\u0623\u0633\u0628\u0648\u0639',birds:'\u0639\u062F\u062F \u0627\u0644\u062F\u062C\u0627\u062C \u0627\u0644\u0645\u0628\u0627\u0639',weight:'\u0627\u0644\u0648\u0632\u0646 \u0627\u0644\u062D\u064A \u0627\u0644\u0625\u062C\u0645\u0627\u0644\u064A (\u0643\u063A)',item:'\u0627\u0633\u0645 \u0627\u0644\u0645\u0639\u062F\u0629',chicks:'\u0639\u062F\u062F \u0627\u0644\u0643\u062A\u0627\u0643\u064A\u062A',choose:'\u0627\u062E\u062A\u0631\u2026',loading:'\u062C\u0627\u0631 \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u0645\u0632\u0631\u0639\u0629\u2026',ready:'\u062C\u0627\u0647\u0632 \u0644\u062A\u0633\u062C\u064A\u0644 \u062C\u062F\u064A\u062F',queued:'\u062A\u0645 \u0627\u0644\u062D\u0641\u0638 \u0639\u0644\u0649 \u0647\u0630\u0627 \u0627\u0644\u062C\u0647\u0627\u0632. \u0641\u064A \u0627\u0646\u062A\u0638\u0627\u0631 \u0627\u0644\u0645\u0632\u0627\u0645\u0646\u0629.',saved:'\u062A\u0645 \u0627\u0644\u062D\u0641\u0638 \u0641\u064A Google Sheets.',pending:'\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0645\u0639\u0644\u0642\u0629',offline:'\u0639\u0646\u062F \u0627\u0646\u0642\u0637\u0627\u0639 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u062A\u0628\u0642\u0649 \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0639\u0644\u0649 \u0627\u0644\u062C\u0647\u0627\u0632 \u062D\u062A\u0649 \u0627\u0644\u0645\u0632\u0627\u0645\u0646\u0629. \u0623\u0628\u0642 \u0647\u0630\u0647 \u0627\u0644\u0635\u0641\u062D\u0629 \u0645\u0641\u062A\u0648\u062D\u0629 \u0644\u0644\u0627\u0633\u062A\u0639\u0645\u0627\u0644 \u062F\u0648\u0646 \u0627\u062A\u0635\u0627\u0644.',queueHint:'\u0635\u062D\u062D \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u0641\u064A \u0627\u0644\u062C\u062F\u0648\u0644 \u062B\u0645 \u0623\u0639\u062F \u0645\u062D\u0627\u0648\u0644\u0629 \u0627\u0644\u0645\u0632\u0627\u0645\u0646\u0629. \u0644\u0627 \u062A\u0645\u0633\u062D \u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u0645\u062A\u0635\u0641\u062D \u0642\u0628\u0644 \u0627\u0644\u0645\u0632\u0627\u0645\u0646\u0629.',foot:'\u0627\u0644\u0643\u0631\u0627\u0621 \u0648\u0627\u0644\u0623\u062C\u0648\u0631: \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0634\u0647\u0631\u064A \xD7 12 \xF7 365. \u0627\u0644\u0645\u062F\u0629 \u062A\u0634\u0645\u0644 \u064A\u0648\u0645 \u0627\u0644\u0628\u062F\u0627\u064A\u0629 \u0648\u0627\u0644\u0646\u0647\u0627\u064A\u0629. \u062A\u0643\u0644\u0641\u0629 \u0627\u0644\u0627\u0646\u062A\u0638\u0627\u0631 \u0645\u062D\u0633\u0648\u0628\u0629 \u0625\u0644\u0649 \u0627\u0644\u064A\u0648\u0645.',empty:'\u0623\u0636\u0641 \u0627\u0644\u0645\u0632\u0631\u0639\u0629 \u0648\u0627\u0644\u0634\u0631\u0643\u0627\u0621 \u0641\u064A \u0627\u0644\u062C\u062F\u0648\u0644 \u0623\u0648\u0644\u0627\u064B \u062B\u0645 \u0623\u0639\u062F \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u0635\u0641\u062D\u0629. \u0627\u062A\u0628\u0639 \u062F\u0644\u064A\u0644 \u0627\u0644\u0625\u0639\u062F\u0627\u062F.',demo:'\u0645\u0639\u0627\u064A\u0646\u0629 \u2022 \u0645\u0632\u0631\u0639\u0629 \u062A\u062C\u0631\u064A\u0628\u064A\u0629. \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0645\u062D\u0641\u0648\u0638\u0629 \u0645\u062D\u0644\u064A\u0627\u064B \u0648\u0644\u0627 \u062A\u0631\u0633\u0644 \u0625\u0644\u0649 Google.',closeHint:'\u0623\u063A\u0644\u0642 \u0627\u0644\u062F\u0648\u0631\u0629 \u0628\u0639\u062F \u0628\u064A\u0639 \u0622\u062E\u0631 \u0627\u0644\u062F\u062C\u0627\u062C. \u062A\u062D\u0642\u0642 \u0645\u0646 \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0627\u0644\u0645\u0639\u0644\u0642\u0629 \u0623\u0648\u0644\u0627\u064B.',fail:'\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u062C\u062F\u0648\u0644. \u064A\u0645\u0643\u0646\u0643 \u0627\u0633\u062A\u0639\u0645\u0627\u0644 \u0627\u0644\u062E\u064A\u0627\u0631\u0627\u062A \u0627\u0644\u0645\u062D\u0641\u0648\u0638\u0629.',clear:'\u062D\u0630\u0641',confirm:'\u0647\u0644 \u062A\u0631\u064A\u062F \u062D\u0630\u0641 \u0647\u0630\u0627 \u0627\u0644\u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u0645\u0639\u0644\u0642\u061F',nothing:'\u0644\u0627 \u062A\u0648\u062C\u062F \u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0645\u0639\u0644\u0642\u0629.',required:'\u062A\u062D\u0642\u0642 \u0645\u0646 \u0627\u0644\u062D\u0642\u0648\u0644 \u0627\u0644\u0645\u0637\u0644\u0648\u0628\u0629.'}};
 Object.assign(TEXT.en,{overhead:'Change overhead rates',annualRent:'Annual rent (MAD)',dailySalary:'Combined salaries per day (MAD)',rateHint:'Date = first day this rate applies. Add a new effective date for future changes; earlier costs keep their old rates. Enter 0 salaries before workers start. Rent is spread across the lease days.',foot:'Annual rent is spread across the lease days. Dated daily salary rates apply to round and waiting days. Both start and end dates count.'});
@@ -1572,7 +1721,7 @@ function fields(){const values={};$('fields').querySelectorAll('input,select').f
  Object.keys(values).forEach(k=>{if($(k))$(k).value=values[k]});if(type==='expense')categoryState();const farmOnly=['start','equipment','overhead','workerName','workerPay','rentPayment','farmSetup','equipmentType'].includes(type);$('roundBox').classList.toggle('hidden',farmOnly);$('round').required=!farmOnly;}
 function categoryState(){const wages=['Worker wages','Worker bonus'].includes($('category').value);if($('worker')){$('worker').required=wages;$('worker').disabled=!wages;$('worker').classList.toggle('hidden',!wages);document.querySelector('label[for="worker"]').classList.toggle('hidden',!wages);}const other=$('category').value==='Other',feed=$('category').value.startsWith('Feed');$('label').required=other;$('label').classList.toggle('hidden',!other);document.querySelector('label[for="label"]').classList.toggle('hidden',!other);$('feedButtons').classList.toggle('hidden',!feed);const chicks=$('category').value==='Chicks',q=$('quantity'),ql=document.querySelector('label[for="quantity"]');q.required=feed||chicks;q.disabled=!(feed||chicks);q.classList.toggle('hidden',q.disabled);ql.classList.toggle('hidden',q.disabled);ql.textContent=chicks?(lang==='ar'?'\u0639\u062F\u062F \u0627\u0644\u0643\u062A\u0627\u0643\u064A\u062A':'Number of chicks'):(lang==='ar'?'\u0643\u0645\u064A\u0629 \u0627\u0644\u0639\u0644\u0641 (\u0643\u063A)':'Feed quantity (kg)');q.min=chicks?'1':'0.001';q.step=chicks?'1':'0.001';document.querySelectorAll('#feedButtons button').forEach(b=>{b.classList.toggle('active',b.dataset.category===$('feedStage').value);b.setAttribute('aria-pressed',b.dataset.category===$('feedStage').value)})}
 function render(){document.documentElement.lang=lang;document.documentElement.dir=lang==='ar'?'rtl':'ltr';$('language').textContent=lang==='ar'?'English':'\u0627\u0644\u0639\u0631\u0628\u064A\u0629';['title','intro','offlineHint','queueHint','foot'].forEach(id=>$(id).textContent=t(id==='offlineHint'?'offline':id));document.querySelectorAll('[data-t]').forEach(e=>e.textContent=t(e.dataset.t));$('groups').replaceChildren();Object.keys(GROUPS).filter(k=>k!=='admin').forEach(k=>{const b=document.createElement('button');b.type='button';b.textContent=t(k);b.classList.toggle('active',group===k);b.setAttribute('aria-pressed',group===k);b.onclick=()=>{group=k;type=GROUPS[k].find(t=>t!=='workerPayment'&&(t!=='farmSetup'||config?.user?.admin));$('fields').replaceChildren();render()};$('groups').append(b)});$('sectionTitle').textContent=t(group);$('sectionDesc').textContent=t(group+'Desc');$('types').replaceChildren();GROUPS[group].filter(k=>k!=='workerBonus'&&k!=='workerPayment'&&(k!=='farmSetup'||config?.user?.admin)).forEach(k=>{const b=document.createElement('button');b.type='button';const icon=document.createElement('span');icon.className='type-icon';icon.setAttribute('aria-hidden','true');icon.textContent=ICONS[k];b.append(icon,document.createTextNode(t(k)));b.classList.toggle('active',type===k);b.setAttribute('aria-pressed',type===k);b.onclick=()=>{type=k;$('fields').replaceChildren();render()};$('types').append(b)});choices();fields();queueView();$('status').textContent=config&&!config.connected?(lang==='ar'?'\u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u0642\u064A\u062F \u0627\u0644\u0625\u0639\u062F\u0627\u062F':'Database connection pending'):demo?t('demo'):config?t('ready'):t('loading');$('setup').classList.toggle('hidden',!!config?.farms.length);$('setup').textContent=config&&!config.connected?(lang==='ar'?'\u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062C\u062F\u0648\u0644 Google \u0644\u0645 \u064A\u0643\u062A\u0645\u0644 \u0628\u0639\u062F':'Google Sheet connection pending'):t('empty');}
-async function rpc(method,arg){if(['removeEntry','restoreEntry'].includes(method))arg={...arg,requestId:crypto.randomUUID()};const routes={getConfig:'config',getRecent:'recent',saveEntry:'save',getMembers:'members',saveMember:'member',getAudit:'audit',removeEntry:'remove',getTrash:'trash',restoreEntry:'restore',getReport:'report',getRecords:'records',getPartnerSettings:'partner-settings',savePartnerSettings:'partners',getWorkspace:'workspace',saveWorkspace:'workspace-save'};const response=await fetch('/api/'+routes[method],{method:arg===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',...(window.trackerAuth?.currentUser?{Authorization:'Bearer '+await window.trackerAuth.currentUser.getIdToken()}:{})},body:arg===undefined?undefined:JSON.stringify(arg)});const value=await response.json();if(!response.ok)throw Object.assign(Error(value.error||'Request failed'),{status:response.status});return value;}
+async function rpc(method,arg){if(['removeEntry','restoreEntry'].includes(method))arg={...arg,requestId:crypto.randomUUID()};const routes={getConfig:'config',getRecent:'recent',saveEntry:'save',getMembers:'members',saveMember:'member',getAudit:'audit',removeEntry:'remove',getTrash:'trash',restoreEntry:'restore',getReport:'report',getRecords:'records',getPartnerSettings:'partner-settings',savePartnerSettings:'partners',getWorkspace:'workspace',saveWorkspace:'workspace-save',getDataSource:'data-source',setDataSource:'data-source'};const response=await fetch('/api/'+routes[method],{method:arg===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',...(window.trackerAuth?.currentUser?{Authorization:'Bearer '+await window.trackerAuth.currentUser.getIdToken()}:{})},body:arg===undefined?undefined:JSON.stringify(arg)});const value=await response.json();if(!response.ok)throw Object.assign(Error(value.error||'Request failed'),{status:response.status});return value;}
 async function loadRecent(){const list=$('recentItems');list.textContent=t('loading');try{recentEntries=demo?[]:await rpc('getRecent');list.replaceChildren();if(!recentEntries.length)list.textContent=t('noRecent');recentEntries.forEach(p=>{const card=document.createElement('div');card.className='recent-card';const title=document.createElement('strong');title.textContent=t(p.type)+(p.category?' \xB7 '+(lang==='ar'?AR[CATS.indexOf(p.category)]:p.category):(p.equipmentType||p.item)?' \xB7 '+(p.equipmentType||p.item):'');const meta=document.createElement('small');const worker=config?.workers?.find(w=>w.id===p.worker);meta.textContent=[p.farm,p.date,p.round?t('round')+' '+p.round:'',worker?.name,p.amount!==undefined?p.amount+' MAD':''].filter(Boolean).join(' \xB7 ');const by=document.createElement('small');by.textContent=(lang==='ar'?'\u0623\u0636\u0627\u0641\u0647: ':'Added by: ')+p.createdByName+(p.updatedByName?' \xB7 '+(lang==='ar'?'\u0639\u062F\u0644\u0647: ':'Edited by: ')+p.updatedByName:'');card.append(title,meta,by);if(config?.permissions?.edit){const b=document.createElement('button');b.type='button';b.textContent=t('edit');b.onclick=()=>editRecent(p);card.append(b)}if(config?.permissions?.remove&&['expense','sale','mortality','equipment','workerBonus','workerPayment'].includes(p.type)){const remove=document.createElement('button');remove.type='button';remove.textContent=lang==='ar'?'\u062D\u0630\u0641':'Remove';remove.onclick=async()=>{if(!confirm(lang==='ar'?'\u0646\u0642\u0644 \u0627\u0644\u062A\u0633\u062C\u064A\u0644 \u0625\u0644\u0649 \u0627\u0644\u0645\u062D\u0630\u0648\u0641\u0627\u062A\u061F':'Move this record to deleted records?'))return;try{await rpc('removeEntry',{id:p.id,type:p.type,expectedRevision:p.expectedRevision});await loadRecent()}catch(e){$('error').textContent=e.message}};card.append(remove)}list.append(card)})}catch(e){list.textContent=String(e.message||e)}}
 function editRecent(p){editing={...p};group=Object.keys(GROUPS).find(k=>GROUPS[k].includes(p.type));type=p.type;$('fields').replaceChildren();render();$('farm').value=p.farm;rounds(String(p.round||''));workerChoices(p.worker);Object.keys(p).forEach(k=>{if($(k)&&['INPUT','SELECT','TEXTAREA'].includes($(k).tagName))$(k).value=p[k]??''});if(type==='expense'&&p.category==='Worker bonus')$('category').append(option('Worker bonus',lang==='ar'?'\u0645\u0643\u0627\u0641\u0623\u0629 \u0627\u0644\u0639\u0645\u0627\u0644 (\u0633\u062C\u0644 \u0633\u0627\u0628\u0642)':'Worker bonus (legacy record)'));if(type==='expense'&&p.category?.startsWith('Feed')){$('category').value='Feed';$('feedStage').value=p.category;}if(type==='expense')categoryState();$('notes').closest('details').open=!!p.notes;$('status').textContent=t('editing');$('entryPanel').scrollIntoView({block:'start',behavior:'smooth'});}
 function editingUI(){ $('entryPanel').classList.toggle('hidden',group==='recent');$('historyPanel').classList.toggle('hidden',group!=='recent');$('editingBanner').classList.toggle('hidden',!editing);$('save').textContent=t(editing?'saveChanges':'save');$('farm').disabled=!!editing;}
@@ -1589,6 +1738,12 @@ async function loadMembers(){try{memberRows=await rpc('getMembers');$('members')
 $('memberForm').onsubmit=async event=>{event.preventDefault();const body={email:$('memberEmail').value,name:$('memberName').value,disabled:$('memberDisabled').checked,permissions:Object.fromEntries(Object.keys(permissionLabels).map(k=>[k,$('permission-'+k).checked]))};try{await rpc('saveMember',body);$('adminStatus').textContent='\u062A\u0645 \u062D\u0641\u0638 \u0627\u0644\u0635\u0644\u0627\u062D\u064A\u0627\u062A / Permissions saved';await loadMembers()}catch(e){$('adminStatus').textContent=e.message}};
 $('loadAudit').onclick=async()=>{try{const rows=await rpc('getAudit');$('auditList').replaceChildren();rows.forEach(r=>{const div=document.createElement('p');div.textContent=[r.at,r.actor_name,r.operation,r.record_id].join(' \xB7 ');$('auditList').append(div)})}catch(e){$('adminStatus').textContent=e.message}};
 $('loadTrash').onclick=async()=>{try{const rows=await rpc('getTrash');$('trashList').replaceChildren();rows.forEach(r=>{const div=document.createElement('p');div.textContent=r.table_name+' \xB7 '+r.deleted_at;const button=document.createElement('button');button.textContent='\u0627\u0633\u062A\u0639\u0627\u062F\u0629 / Restore';button.onclick=async()=>{try{await rpc('restoreEntry',{id:r.id});$('loadTrash').click()}catch(e){$('adminStatus').textContent=e.message}};div.append(button);$('trashList').append(div)})}catch(e){$('adminStatus').textContent=e.message}};
+function showDataSource(s){const d1=s.source==='d1';const lines=[d1?'البيانات محفوظة في قاعدة البيانات، وGoogle Sheet نسخة للعرض / Data is kept in the database; the Google Sheet is a copy':'البيانات محفوظة في Google Sheet / Data is kept in the Google Sheet'];if(d1)lines.push('في انتظار النسخ إلى الجدول / Waiting to copy to the sheet: '+s.pending+(s.failed?' \xB7 فشل / failed: '+s.failed:''));if(s.lastError&&(s.pending||s.failed))lines.push('آخر خطأ / Last error: '+s.lastError);if(s.importedAt)lines.push('تاريخ النقل / Moved on: '+s.importedAt.slice(0,16).replace('T',' '));$('dataSourceInfo').textContent=lines.join('\\n');$('useD1').classList.toggle('hidden',d1);$('useSheet').classList.toggle('hidden',!d1);$('retryMirror').classList.toggle('hidden',!s.failed)}
+async function changeDataSource(source,question){if(question&&!confirm(question))return;$('adminStatus').textContent='...';try{showDataSource(await rpc('setDataSource',{source}));$('adminStatus').textContent='✓'}catch(e){$('adminStatus').textContent=e.message}}
+$('loadDataSource').onclick=async()=>{try{showDataSource(await rpc('getDataSource'))}catch(e){$('adminStatus').textContent=e.message}};
+$('useD1').onclick=()=>changeDataSource('d1','سيتم نسخ Google Sheet مرة واحدة إلى قاعدة البيانات، وبعدها لن تصل التعديلات المكتوبة مباشرة في الجدول إلى التطبيق. متابعة؟ / The Google Sheet will be copied once into the database. After that, edits typed directly in the sheet no longer reach the app. Continue?');
+$('useSheet').onclick=()=>changeDataSource('sheet','الرجوع إلى Google Sheet كمصدر للبيانات؟ / Go back to the Google Sheet as the data source?');
+$('retryMirror').onclick=()=>changeDataSource('retry');
 function reportChoices(){const farm=$('reportFarm').value;$('reportFarm').replaceChildren();(config?.farms||[]).forEach(f=>$('reportFarm').append(option(f.name,f.name)));$('reportFarm').value=farm||config?.farms[0]?.name||'';reportScopeChoices()}
 function reportScopeChoices(){const prior=$('reportScope').value;$('reportScope').replaceChildren(option('\u0643\u0644 \u0627\u0644\u0645\u0632\u0631\u0639\u0629',lang==='ar'?'\u062C\u0645\u064A\u0639 \u0627\u0644\u062F\u0648\u0631\u0627\u062A':'All rounds'));(config?.rounds||[]).filter(r=>r.farm===$('reportFarm').value).forEach(r=>$('reportScope').append(option('\u0627\u0644\u062F\u0648\u0631\u0629 '+r.number,(lang==='ar'?'\u0627\u0644\u062F\u0648\u0631\u0629 ':'Round ')+r.number)));if([...$('reportScope').options].some(o=>o.value===prior))$('reportScope').value=prior;}
 $('reportFarm').onchange=reportScopeChoices;
@@ -1898,7 +2053,7 @@ startAuthentication();\r
 
 <\/script></body></html>
 `;
-var SCHEMA_SQL = "CREATE TABLE IF NOT EXISTS members(email TEXT PRIMARY KEY,name TEXT NOT NULL,permissions TEXT NOT NULL,disabled INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS metadata(id TEXT PRIMARY KEY,table_name TEXT NOT NULL,created_by TEXT NOT NULL,created_name TEXT NOT NULL,created_at TEXT NOT NULL,updated_by TEXT NOT NULL,updated_name TEXT NOT NULL,updated_at TEXT NOT NULL,revision INTEGER NOT NULL,deleted_at TEXT,before_delete TEXT);\nCREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY,actor TEXT NOT NULL,actor_name TEXT NOT NULL,operation TEXT NOT NULL,record_id TEXT NOT NULL,at TEXT NOT NULL,before_json TEXT,after_json TEXT);\nCREATE TABLE IF NOT EXISTS locks(name TEXT PRIMARY KEY,token TEXT NOT NULL,expires INTEGER NOT NULL);\nCREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,actor TEXT NOT NULL,actor_name TEXT NOT NULL,operation TEXT NOT NULL,writes_json TEXT NOT NULL,metadata_json TEXT NOT NULL,state TEXT NOT NULL,at TEXT NOT NULL);\n";
+var SCHEMA_SQL = "CREATE TABLE IF NOT EXISTS members(email TEXT PRIMARY KEY,name TEXT NOT NULL,permissions TEXT NOT NULL,disabled INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS metadata(id TEXT PRIMARY KEY,table_name TEXT NOT NULL,created_by TEXT NOT NULL,created_name TEXT NOT NULL,created_at TEXT NOT NULL,updated_by TEXT NOT NULL,updated_name TEXT NOT NULL,updated_at TEXT NOT NULL,revision INTEGER NOT NULL,deleted_at TEXT,before_delete TEXT);\nCREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY,actor TEXT NOT NULL,actor_name TEXT NOT NULL,operation TEXT NOT NULL,record_id TEXT NOT NULL,at TEXT NOT NULL,before_json TEXT,after_json TEXT);\nCREATE TABLE IF NOT EXISTS locks(name TEXT PRIMARY KEY,token TEXT NOT NULL,expires INTEGER NOT NULL);\nCREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,actor TEXT NOT NULL,actor_name TEXT NOT NULL,operation TEXT NOT NULL,writes_json TEXT NOT NULL,metadata_json TEXT NOT NULL,state TEXT NOT NULL,at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS sheet_tabs(title TEXT PRIMARY KEY,sheet_id INTEGER,rows TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS mirror(seq INTEGER PRIMARY KEY AUTOINCREMENT,spreadsheet TEXT NOT NULL,body TEXT NOT NULL,at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,state TEXT NOT NULL DEFAULT 'pending');\n";
 var EMPTY = createCore({}, /* @__PURE__ */ new Set());
 var schema = EMPTY.schema;
 var tabs = EMPTY.tabs;
@@ -1919,15 +2074,15 @@ function actor(identity, members, action) {
   return authorize({ verified: true, email: identity.email, name: identity.name }, members, action);
 }
 __name(actor, "actor");
-async function acquire(db) {
+async function acquire(db, name = "sheet") {
   const token = crypto.randomUUID(), now = Date.now();
-  const r = await db.prepare("INSERT INTO locks(name,token,expires) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE locks.expires < ? RETURNING token").bind("sheet", token, now + 45e3, now).first();
+  const r = await db.prepare("INSERT INTO locks(name,token,expires) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE locks.expires < ? RETURNING token").bind(name, token, now + 45e3, now).first();
   if (!r || r.token !== token) throw Error("BUSY_RETRY");
   return token;
 }
 __name(acquire, "acquire");
-async function release(db, token) {
-  await db.prepare("DELETE FROM locks WHERE name=? AND token=?").bind("sheet", token).run();
+async function release(db, token, name = "sheet") {
+  await db.prepare("DELETE FROM locks WHERE name=? AND token=?").bind(name, token).run();
 }
 __name(release, "release");
 async function audit(db, user, operation, id, before, after) {
@@ -2235,6 +2390,41 @@ async function runApi(request, env, identity) {
       await release(env.DB, token);
     }
   }
+  if (operation === "data-source" && method === "GET") {
+    const user = actor(identity, members, "manage");
+    if (!user.admin) throw Error("FORBIDDEN");
+    return json(await dataSourceStatus(env));
+  }
+  if (operation === "data-source" && method === "POST") {
+    const token = await acquire(env.DB);
+    try {
+      members = await memberList(env.DB);
+      const user = actor(identity, members, "manage");
+      if (!user.admin) throw Error("FORBIDDEN");
+      const current = await dataSource(env);
+      if (body.source === "d1") {
+        if (current === "d1") throw Error("ALREADY_USING_D1");
+        await recoverPending(env);
+        if (await env.DB.prepare("SELECT id FROM requests WHERE state='pending' LIMIT 1").first()) throw Error("BUSY_RETRY");
+        const imported = await importSheetToStore(env);
+        await audit(env.DB, user, "data-source", "d1", { source: current }, { source: "d1", ...imported });
+      } else if (body.source === "sheet") {
+        if (current !== "d1") throw Error("ALREADY_USING_SHEET");
+        // Going back is only safe once Google has every write D1 has.
+        await flushMirror(env);
+        const status = await dataSourceStatus(env);
+        if (status.pending || status.failed) throw Error("MIRROR_NOT_EMPTY");
+        await env.DB.prepare("UPDATE settings SET value='sheet' WHERE name='data_source'").run();
+        await audit(env.DB, user, "data-source", "sheet", { source: current }, { source: "sheet" });
+      } else if (body.source === "retry") {
+        await env.DB.prepare("UPDATE mirror SET state='pending' WHERE state='failed'").run();
+        await flushMirror(env);
+      } else throw Error("INVALID_SOURCE");
+      return json(await dataSourceStatus(env));
+    } finally {
+      await release(env.DB, token);
+    }
+  }
   if (operation === "trash" && method === "GET") {
     const user = actor(identity, members, "manage");
     if (!user.admin) throw Error("FORBIDDEN");
@@ -2303,7 +2493,12 @@ function validateRestore(data) {
   }
 }
 __name(validateRestore, "validateRestore");
-var worker_bundle_default = { async fetch(request, env, ctx) {
+var worker_bundle_default = { async scheduled(event, env, ctx) {
+  // Cron trigger: keeps copying queued writes to Google even when nobody is using the app.
+  await init(env.DB);
+  await flushMirror(env);
+}, async fetch(request, env, ctx) {
+  adminOverride = env.ADMIN_EMAIL ? normalizeEmail(env.ADMIN_EMAIL) : null;
   try {
     const authUrl = new URL(request.url);
     if (authUrl.pathname === "/auth/config") return json({ enabled: !!env.FIREBASE_PROJECT_ID, apiKey: env.FIREBASE_API_KEY || "", projectId: env.FIREBASE_PROJECT_ID || "", authDomain: env.FIREBASE_AUTH_DOMAIN || "" });
@@ -2312,7 +2507,13 @@ var worker_bundle_default = { async fetch(request, env, ctx) {
     const identity = env.FIREBASE_PROJECT_ID ? await verifyFirebaseToken(request, env) : await ctx.access.getIdentity();
     if (!identity?.email) return json({ error: "UNAUTHENTICATED" }, 401);
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/")) return await runApi(request, env, identity);
+    if (url.pathname.startsWith("/api/")) {
+      const response = await runApi(request, env, identity);
+      // Copy any queued writes to the Google Sheet after answering.
+      ctx.waitUntil?.(flushMirror(env).catch(() => {
+      }));
+      return response;
+    }
     await init(env.DB);
     actor(identity, await memberList(env.DB), "open");
     return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" } });

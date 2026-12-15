@@ -10,3 +10,8 @@ keep_vars = true
 binding = "DB"
 database_name = "tiznit-access-history"
 database_id = "24c30b4b-d2a6-4674-97e3-ec9332651103"
+
+# Copies writes queued in D1 to the Google Sheet (see flushMirror), even when
+# nobody is using the app. Harmless while the Google Sheet is still the source.
+[triggers]
+crons = ["*/5 * * * *"]

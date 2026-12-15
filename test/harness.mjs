@@ -29,21 +29,24 @@ function d1() {
 
 const colIndex = (letters) => [...letters].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
 const parseRange = (range) => {
-  const m = range.match(/^'((?:[^']|'')+)'!([A-Z]+)(\d+)(?::[A-Z]+\d*)?$/);
+  const whole = range.match(/^'((?:[^']|'')+)'$/);
+  if (whole) return { tab: whole[1].replace(/''/g, "'"), col: 0, row: 1, endRow: Infinity };
+  const m = range.match(/^'((?:[^']|'')+)'!([A-Z]+)(\d+)(?::([A-Z]+)(\d*))?$/);
   if (!m) throw Error("bad range " + range);
-  return { tab: m[1].replace(/''/g, "'"), col: colIndex(m[2]), row: +m[3] };
+  return { tab: m[1].replace(/''/g, "'"), col: colIndex(m[2]), row: +m[3], endCol: m[4] ? colIndex(m[4]) : undefined, endRow: m[5] ? +m[5] : m[4] ? Infinity : +m[3] };
 };
 
 export function createEnv({ tabs = {}, failWrites = null } = {}) {
   // failWrites(body) may return an HTTP status to fail that write with.
   const sheet = new Map(Object.entries(tabs).map(([k, rows]) => [k, rows.map((r) => r.slice())]));
-  const stats = { reads: 0, writes: 0, tokenCalls: 0 };
+  const stats = { reads: 0, writes: 0, tokenCalls: 0, calls: 0 };
   const control = { failWrites };
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const env = {
     DB: d1(),
     GOOGLE_SERVICE_ACCOUNT: JSON.stringify({ client_email: "test@example.iam", private_key: privateKey.export({ type: "pkcs8", format: "pem" }) }),
     GOOGLE_SHEET_ID: "test-sheet",
+    ADMIN_EMAIL: ADMIN,
   };
   addMember(env, TESTER);
   const rowsOf = (tab) => { if (!sheet.has(tab)) sheet.set(tab, [[], []]); return sheet.get(tab); };
@@ -52,6 +55,8 @@ export function createEnv({ tabs = {}, failWrites = null } = {}) {
     const ok = (body) => new Response(JSON.stringify(body), { status: 200 });
     if (url.host === "oauth2.googleapis.com") { stats.tokenCalls++; return ok({ access_token: "t", expires_in: 3600 }); }
     if (url.host !== "sheets.googleapis.com") throw Error("unexpected fetch " + url);
+    stats.calls++;
+    if (control.googleDown) return new Response("{}", { status: 503 });
     if (url.pathname.endsWith(":batchUpdate") && !url.pathname.includes("/values")) {
       const body = JSON.parse(init.body);
       const replies = body.requests.map((r) => {
@@ -77,9 +82,14 @@ export function createEnv({ tabs = {}, failWrites = null } = {}) {
     if (url.pathname.endsWith("/values:batchGet")) {
       stats.reads++;
       const valueRanges = url.searchParams.getAll("ranges").map((range) => {
-        const { tab, col, row } = parseRange(range);
-        if (!sheet.has(tab)) return { range };
-        const values = sheet.get(tab).slice(row - 1).map((r) => (r || []).slice(col)).filter((r) => r.some((v) => v !== "" && v != null));
+        const { tab, col, row, endCol, endRow } = parseRange(range);
+        if (!sheet.has(tab)) throw Error("batchGet of missing tab " + tab);
+        const values = sheet.get(tab).slice(row - 1, endRow).map((r) => {
+          const cells = (r || []).slice(col, endCol === undefined ? undefined : endCol + 1).map((v) => v ?? "");
+          while (cells.length && (cells.at(-1) === "" || cells.at(-1) == null)) cells.pop();
+          return cells;
+        });
+        while (values.length && !values.at(-1).length) values.pop();
         return { range, values };
       });
       return ok({ valueRanges });
@@ -91,6 +101,7 @@ export function createEnv({ tabs = {}, failWrites = null } = {}) {
 }
 
 export const TESTER = "tester@example.com";
+export const ADMIN = "admin@example.com";
 const SCHEMA = "CREATE TABLE IF NOT EXISTS members(email TEXT PRIMARY KEY,name TEXT NOT NULL,permissions TEXT NOT NULL,disabled INTEGER NOT NULL DEFAULT 0);";
 export function addMember(env, email, permissions = { view: true, add: true, edit: true, remove: true }) {
   env.DB.raw.exec(SCHEMA);
@@ -106,6 +117,10 @@ export function call(worker, env, path, body, email = TESTER) {
   const request = new Request(origin + path, body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: JSON.stringify(body),
   });
-  const ctx = { access: { getIdentity: async () => ({ email, name: "Test" }) } };
-  return worker.fetch(request, env, ctx).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const background = [];
+  const ctx = { access: { getIdentity: async () => ({ email, name: "Test" }) }, waitUntil: (p) => background.push(p) };
+  return worker.fetch(request, env, ctx).then(async (r) => {
+    await Promise.all(background);
+    return { status: r.status, body: await r.json() };
+  });
 }
