@@ -44,6 +44,11 @@ try {
   assert.equal(stored[0].id, bad.id);
   assert.match(stored[0].rejected, /outside lease/);
   assert.match(await page.textContent("#queueItems"), /outside lease/, "the reason is shown next to the entry");
+  // One message says both what was saved and what was not.
+  await page.waitForFunction(() => /4,321/.test(document.querySelector("#toast")?.textContent));
+  assert.match(await page.textContent("#toast"), /outside lease/);
+  assert.ok(await page.isVisible("#toast"));
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] });
 
   // Coming back online again does not resend the rejected entry...
   const before = saves.length;
@@ -55,6 +60,15 @@ try {
   await page.click("#sync");
   await page.waitForTimeout(1000);
   assert.equal(saves.length, before + 1);
+  // When everything goes through, the message is green and names the entry.
+  const page2 = await browser.newPage();
+  await page2.addInitScript(([k, q]) => localStorage.setItem(k, q), ["tiznit.queue." + TESTER, JSON.stringify([rent({ amount: "70000" })])]);
+  await page2.goto("http://localhost:" + server.address().port + "/");
+  await page2.waitForFunction(() => document.querySelector("#queueLabel")?.textContent.includes("1"));
+  await page2.evaluate(() => window.dispatchEvent(new Event("online")));
+  await page2.waitForFunction(() => /70,000/.test(document.querySelector("#toast")?.textContent), null, { timeout: 15000 });
+  assert.match(await page2.getAttribute("#toast", "class"), /toast-ok/);
+  if (process.argv[3]) await page2.screenshot({ path: process.argv[3] });
   console.log("browser queue check passed");
 } finally {
   await browser.close();

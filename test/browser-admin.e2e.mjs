@@ -38,7 +38,7 @@ try {
   assert.equal(env.DB.raw.prepare("SELECT value FROM settings WHERE name='data_source'").get().value, "d1");
   assert.ok(await page.isVisible("#useSheet"));
   assert.ok(!(await page.isVisible("#useD1")));
-  await page.screenshot({ path: process.argv[2] || "/dev/null" });
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] });
   assert.deepEqual(errors, []);
   console.log("browser admin check passed");
 } finally {
