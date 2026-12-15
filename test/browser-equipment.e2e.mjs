@@ -36,6 +36,9 @@ try {
   assert.equal(await page.evaluate(() => document.querySelector("#equipmentType").tagName), "SELECT");
   const options = () => page.$$eval("#equipmentType option", (o) => o.map((x) => x.value).filter(Boolean));
   assert.deepEqual(await options(), ["Feeders"]);
+  // It looks like a list: the arrow image is allowed to load.
+  const arrow = await page.evaluate(async () => { const img = new Image(); img.src = getComputedStyle(document.querySelector("#equipmentType")).backgroundImage.slice(5, -2); return new Promise((r) => { img.onload = () => r(true); img.onerror = () => r(false); }); });
+  assert.ok(arrow, "dropdown arrow is drawn");
   // A new type is added once and selected straight away.
   await page.locator("#fields button", { hasText: /＋/ }).click();
   await page.fill("#newEquipmentTypeName", "Heaters");
