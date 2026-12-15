@@ -429,7 +429,7 @@ function createCore(raw, changed) {
       if (p.type === "farmSetup") {
         const from = date_(p.leaseStart), through = date_(p.leaseEnd);
         if (day_(through) < day_(from)) throw Error("Check lease dates");
-        const dates = [...rows_("Expenses").filter((x) => x[2] === p.farm).map((x) => x[1]), ...rows_("Rounds").filter((x) => x[1] === p.farm).flatMap((x) => [x[3], x[4]].filter(Boolean)), ...rows_("Worker Pay").filter((x) => x[1] === p.farm).map((x) => x[3]), ...rows_("Rent Payments").filter((x) => x[1] === p.farm).map((x) => x[2])];
+        const dates = [...rows_("Expenses").filter((x) => x[2] === p.farm).map((x) => x[1]), ...rows_("Rounds").filter((x) => x[1] === p.farm).flatMap((x) => [x[3], x[4]].filter(Boolean)), ...rows_("Worker Pay").filter((x) => x[1] === p.farm).map((x) => x[3])];
         if (dates.some((v) => day_(v) < day_(from) || day_(v) > day_(through))) throw Error("Lease must cover existing records / \u064A\u062C\u0628 \u0623\u0646 \u064A\u0634\u0645\u0644 \u0627\u0644\u0639\u0642\u062F \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0627\u0644\u0645\u0648\u062C\u0648\u062F\u0629");
         const row2 = f.slice();
         row2[1] = from;
@@ -463,14 +463,19 @@ function createCore(raw, changed) {
         refresh_();
         return { ok: true };
       }
-      num_(f[3], 0);
-      num_(f[4], 0);
-      num_(f[5], 1, true);
-      if (day_(f[2]) < day_(f[1])) throw Error("Check lease dates");
-      const partners = rows_("Partners").filter((r2) => r2[0] === p.farm);
-      if (Math.abs(partners.reduce((s, r2) => s + Number(r2[2]), 0) - 1) > 1e-6) throw Error("Partner shares must total 100%");
+      // Rent is often paid before the lease dates in the app, or entered long
+      // after the fact, so a rent payment only needs valid dates of its own.
+      const leaseFree = p.type === "rentPayment";
+      if (!leaseFree) {
+        num_(f[3], 0);
+        num_(f[4], 0);
+        num_(f[5], 1, true);
+        if (day_(f[2]) < day_(f[1])) throw Error("Check lease dates");
+        const partners = rows_("Partners").filter((r2) => r2[0] === p.farm);
+        if (Math.abs(partners.reduce((s, r2) => s + Number(r2[2]), 0) - 1) > 1e-6) throw Error("Partner shares must total 100%");
+      }
       const date = date_(p.date), d = day_(p.date);
-      if (d < day_(f[1]) || d > day_(f[2])) throw Error("Date outside lease");
+      if (!leaseFree && (d < day_(f[1]) || d > day_(f[2]))) throw Error("Date outside lease");
       const rounds = rows_("Rounds").filter((r2) => r2[1] === p.farm);
       const r = rounds.find((r2) => String(r2[2]) === String(p.round));
       let n, row;
@@ -1027,7 +1032,7 @@ function createCore(raw, changed) {
         const f = rows_("Farms").find((x) => x[0] === m.id), next = f.slice();
         next[m.column - 1] = m.column === 7 ? num_(value, 0) : date_(value);
         if (next[1] && next[2] && day_(next[2]) < day_(next[1])) throw Error("\u0646\u0647\u0627\u064A\u0629 \u0627\u0644\u0639\u0642\u062F \u0642\u0628\u0644 \u0628\u062F\u0627\u064A\u062A\u0647");
-        const dates = [...rows_("Expenses").filter((x) => x[2] === m.id).map((x) => x[1]), ...rows_("Rounds").filter((x) => x[1] === m.id).flatMap((x) => [x[3], x[4]].filter(Boolean)), ...rows_("Rent Payments").filter((x) => x[1] === m.id).map((x) => x[2])];
+        const dates = [...rows_("Expenses").filter((x) => x[2] === m.id).map((x) => x[1]), ...rows_("Rounds").filter((x) => x[1] === m.id).flatMap((x) => [x[3], x[4]].filter(Boolean))];
         if (dates.some((x) => next[1] && day_(x) < day_(next[1]) || next[2] && day_(x) > day_(next[2]))) throw Error("\u0627\u0644\u0639\u0642\u062F \u064A\u062C\u0628 \u0623\u0646 \u064A\u0634\u0645\u0644 \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0627\u0644\u0645\u0648\u062C\u0648\u062F\u0629");
         sheet_("Farms").getRange(idRow_("Farms", m.id), m.column).setValue(next[m.column - 1]);
         if (m.column === 7 && rows_("Overhead Rates").some((x) => x[1] === m.id)) sheet_("Overhead Rates").appendRow([Utilities.getUuid(), m.id, /* @__PURE__ */ new Date(), next[6], 0, "\u062A\u063A\u064A\u064A\u0631 \u0627\u0644\u0643\u0631\u0627\u0621 \u0645\u0646 \u0627\u0644\u0625\u0639\u062F\u0627\u062F\u0627\u062A"]);
@@ -1103,12 +1108,21 @@ async function googleToken(env) {
   return cachedToken.token;
 }
 __name(googleToken, "googleToken");
+var sleep = /* @__PURE__ */ __name((ms) => new Promise((resolve) => setTimeout(resolve, ms)), "sleep");
 async function sheets(env, path, method = "GET", body) {
   const token = await googleToken(env);
-  const r = await fetch("https://sheets.googleapis.com/v4/spreadsheets/" + (env.GOOGLE_SHEET_ID || SHEET) + path, { method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : void 0 });
-  const result = await r.json();
-  if (!r.ok) throw Error(r.status === 403 ? "SHEET_ACCESS_REQUIRED" : r.status === 429 ? "GOOGLE_RATE_LIMIT" : "SHEET_REQUEST_FAILED");
-  return result;
+  // Google's per-minute quota and brief outages clear up on their own, so
+  // retry those a couple of times before giving up.
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch("https://sheets.googleapis.com/v4/spreadsheets/" + (env.GOOGLE_SHEET_ID || SHEET) + path, { method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : void 0 });
+    if ((r.status === 429 || r.status >= 500) && attempt < 2) {
+      await sleep(1e3 * (attempt + 1));
+      continue;
+    }
+    const result = await r.json().catch(() => ({}));
+    if (!r.ok) throw Error(r.status === 403 ? "SHEET_ACCESS_REQUIRED" : r.status === 429 ? "GOOGLE_RATE_LIMIT" : r.status >= 500 ? "GOOGLE_UNAVAILABLE" : "SHEET_REQUEST_FAILED");
+    return result;
+  }
 }
 __name(sheets, "sheets");
 function dateColumns(labels) {
@@ -1308,7 +1322,7 @@ async function applyWorkspacePatch(core, changed, p) {
     const next = row.slice(), start = inputDate(p.leaseStart, true), end = inputDate(p.leaseEnd, true), rent = p.annualRent === "" ? "" : Number(p.annualRent);
     if (rent !== "" && (!Number.isFinite(rent) || rent < 0)) throw Error("\u062A\u062D\u0642\u0642 \u0645\u0646 \u0645\u0628\u0644\u063A \u0627\u0644\u0643\u0631\u0627\u0621 / Check rent amount");
     if (start && end && day(end) < day(start)) throw Error("Check lease date order");
-    const dates = [...data.Rounds.filter((r) => r[1] === row[0]).flatMap((r) => [r[3], r[4], r[7]].filter(Boolean)), ...data.Expenses.filter((r) => r[2] === row[0]).map((r) => r[1]), ...data.Sales.filter((r) => r[2] === row[0]).map((r) => r[1]), ...data.Mortality.filter((r) => r[1] === row[0]).map((r) => r[3]), ...data["Rent Payments"].filter((r) => r[1] === row[0]).flatMap((r) => [r[2], r[4], r[5]].filter(Boolean))];
+    const dates = [...data.Rounds.filter((r) => r[1] === row[0]).flatMap((r) => [r[3], r[4], r[7]].filter(Boolean)), ...data.Expenses.filter((r) => r[2] === row[0]).map((r) => r[1]), ...data.Sales.filter((r) => r[2] === row[0]).map((r) => r[1]), ...data.Mortality.filter((r) => r[1] === row[0]).map((r) => r[3])];
     if (dates.length && (!start || !end || dates.some((d) => day(d) < day(start) || day(d) > day(end)))) throw Error("\u064A\u062C\u0628 \u0623\u0646 \u064A\u063A\u0637\u064A \u0627\u0644\u0639\u0642\u062F \u0627\u0644\u062A\u0633\u062C\u064A\u0644\u0627\u062A \u0627\u0644\u062D\u0627\u0644\u064A\u0629 / Lease must cover existing records");
     next[1] = start;
     next[2] = end;
@@ -1543,7 +1557,7 @@ let group='entries';
 function read(k,f){try{return JSON.parse(storage.getItem(k))||f}catch{return f}}
 let queue=read(key,[]);const t=k=>TEXT[lang][k];
 function option(value,label){const o=document.createElement('option');o.value=value;o.textContent=label;return o}
-function queueView(){ $('queueLabel').textContent=t('pending')+' \xB7 '+queue.length;if(queue.length)$('queueDetails').open=true;$('queueItems').replaceChildren();if(!queue.length)$('queueItems').textContent=t('nothing');queue.forEach(p=>{const d=document.createElement('p');d.textContent=p.farm+' / '+p.round+' \xB7 '+t(p.type)+' \xB7 '+(p.date||'')+' ';const b=document.createElement('button');b.type='button';b.textContent=t('clear');b.style.width='auto';b.disabled=busy;b.onclick=()=>{if(confirm(t('confirm'))){queue=queue.filter(x=>x.id!==p.id);persist();}};d.append(b);$('queueItems').append(d)});$('sync').disabled=busy||!queue.length||demo;}
+function queueView(){ $('queueLabel').textContent=t('pending')+' \xB7 '+queue.length;if(queue.length)$('queueDetails').open=true;$('queueItems').replaceChildren();if(!queue.length)$('queueItems').textContent=t('nothing');queue.forEach(p=>{const d=document.createElement('p');d.textContent=p.farm+' / '+p.round+' \xB7 '+t(p.type)+' \xB7 '+(p.date||'')+' '+(p.rejected?'\xB7 '+p.rejected+' ':'');if(p.rejected)d.style.color='#b42318';const b=document.createElement('button');b.type='button';b.textContent=t('clear');b.style.width='auto';b.disabled=busy;b.onclick=()=>{if(confirm(t('confirm'))){queue=queue.filter(x=>x.id!==p.id);persist();}};d.append(b);$('queueItems').append(d)});$('sync').disabled=busy||!queue.length||demo;}
 function persist(){storage.setItem(key,JSON.stringify(queue));queueView()}
 function choices(){const f=$('farm').value,r=$('round').value;$('farm').replaceChildren(option('',t('choose')));(config?.farms||[]).forEach(x=>$('farm').append(option(x.name,x.name)));$('farm').value=f||(config?.farms.length===1?config.farms[0].name:'');rounds(r)}
 function rounds(selected){$('round').replaceChildren(option('',t('choose')));const list=(config?.rounds||[]).filter(x=>x.farm===$('farm').value&&(type==='close'?!x.end:type==='arrival'?!x.end&&!x.arrival:true));list.forEach(x=>$('round').append(option(x.number,String(x.number)+(x.end?' \u2713':''))));$('round').value=selected||(list.filter(x=>!x.end).length===1?list.find(x=>!x.end).number:'');$('roundNotice').textContent=t('noRound');$('roundNotice').classList.toggle('hidden',!$('farm').value||list.length>0||['start','equipment','overhead','workerName','workerPay','rentPayment','farmSetup','equipmentType'].includes(type));}
@@ -1558,14 +1572,14 @@ function fields(){const values={};$('fields').querySelectorAll('input,select').f
  Object.keys(values).forEach(k=>{if($(k))$(k).value=values[k]});if(type==='expense')categoryState();const farmOnly=['start','equipment','overhead','workerName','workerPay','rentPayment','farmSetup','equipmentType'].includes(type);$('roundBox').classList.toggle('hidden',farmOnly);$('round').required=!farmOnly;}
 function categoryState(){const wages=['Worker wages','Worker bonus'].includes($('category').value);if($('worker')){$('worker').required=wages;$('worker').disabled=!wages;$('worker').classList.toggle('hidden',!wages);document.querySelector('label[for="worker"]').classList.toggle('hidden',!wages);}const other=$('category').value==='Other',feed=$('category').value.startsWith('Feed');$('label').required=other;$('label').classList.toggle('hidden',!other);document.querySelector('label[for="label"]').classList.toggle('hidden',!other);$('feedButtons').classList.toggle('hidden',!feed);const chicks=$('category').value==='Chicks',q=$('quantity'),ql=document.querySelector('label[for="quantity"]');q.required=feed||chicks;q.disabled=!(feed||chicks);q.classList.toggle('hidden',q.disabled);ql.classList.toggle('hidden',q.disabled);ql.textContent=chicks?(lang==='ar'?'\u0639\u062F\u062F \u0627\u0644\u0643\u062A\u0627\u0643\u064A\u062A':'Number of chicks'):(lang==='ar'?'\u0643\u0645\u064A\u0629 \u0627\u0644\u0639\u0644\u0641 (\u0643\u063A)':'Feed quantity (kg)');q.min=chicks?'1':'0.001';q.step=chicks?'1':'0.001';document.querySelectorAll('#feedButtons button').forEach(b=>{b.classList.toggle('active',b.dataset.category===$('feedStage').value);b.setAttribute('aria-pressed',b.dataset.category===$('feedStage').value)})}
 function render(){document.documentElement.lang=lang;document.documentElement.dir=lang==='ar'?'rtl':'ltr';$('language').textContent=lang==='ar'?'English':'\u0627\u0644\u0639\u0631\u0628\u064A\u0629';['title','intro','offlineHint','queueHint','foot'].forEach(id=>$(id).textContent=t(id==='offlineHint'?'offline':id));document.querySelectorAll('[data-t]').forEach(e=>e.textContent=t(e.dataset.t));$('groups').replaceChildren();Object.keys(GROUPS).filter(k=>k!=='admin').forEach(k=>{const b=document.createElement('button');b.type='button';b.textContent=t(k);b.classList.toggle('active',group===k);b.setAttribute('aria-pressed',group===k);b.onclick=()=>{group=k;type=GROUPS[k].find(t=>t!=='workerPayment'&&(t!=='farmSetup'||config?.user?.admin));$('fields').replaceChildren();render()};$('groups').append(b)});$('sectionTitle').textContent=t(group);$('sectionDesc').textContent=t(group+'Desc');$('types').replaceChildren();GROUPS[group].filter(k=>k!=='workerBonus'&&k!=='workerPayment'&&(k!=='farmSetup'||config?.user?.admin)).forEach(k=>{const b=document.createElement('button');b.type='button';const icon=document.createElement('span');icon.className='type-icon';icon.setAttribute('aria-hidden','true');icon.textContent=ICONS[k];b.append(icon,document.createTextNode(t(k)));b.classList.toggle('active',type===k);b.setAttribute('aria-pressed',type===k);b.onclick=()=>{type=k;$('fields').replaceChildren();render()};$('types').append(b)});choices();fields();queueView();$('status').textContent=config&&!config.connected?(lang==='ar'?'\u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u0642\u064A\u062F \u0627\u0644\u0625\u0639\u062F\u0627\u062F':'Database connection pending'):demo?t('demo'):config?t('ready'):t('loading');$('setup').classList.toggle('hidden',!!config?.farms.length);$('setup').textContent=config&&!config.connected?(lang==='ar'?'\u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062C\u062F\u0648\u0644 Google \u0644\u0645 \u064A\u0643\u062A\u0645\u0644 \u0628\u0639\u062F':'Google Sheet connection pending'):t('empty');}
-async function rpc(method,arg){if(['removeEntry','restoreEntry'].includes(method))arg={...arg,requestId:crypto.randomUUID()};const routes={getConfig:'config',getRecent:'recent',saveEntry:'save',getMembers:'members',saveMember:'member',getAudit:'audit',removeEntry:'remove',getTrash:'trash',restoreEntry:'restore',getReport:'report',getRecords:'records',getPartnerSettings:'partner-settings',savePartnerSettings:'partners',getWorkspace:'workspace',saveWorkspace:'workspace-save'};const response=await fetch('/api/'+routes[method],{method:arg===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',...(window.trackerAuth?.currentUser?{Authorization:'Bearer '+await window.trackerAuth.currentUser.getIdToken()}:{})},body:arg===undefined?undefined:JSON.stringify(arg)});const value=await response.json();if(!response.ok)throw Error(value.error||'Request failed');return value;}
+async function rpc(method,arg){if(['removeEntry','restoreEntry'].includes(method))arg={...arg,requestId:crypto.randomUUID()};const routes={getConfig:'config',getRecent:'recent',saveEntry:'save',getMembers:'members',saveMember:'member',getAudit:'audit',removeEntry:'remove',getTrash:'trash',restoreEntry:'restore',getReport:'report',getRecords:'records',getPartnerSettings:'partner-settings',savePartnerSettings:'partners',getWorkspace:'workspace',saveWorkspace:'workspace-save'};const response=await fetch('/api/'+routes[method],{method:arg===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',...(window.trackerAuth?.currentUser?{Authorization:'Bearer '+await window.trackerAuth.currentUser.getIdToken()}:{})},body:arg===undefined?undefined:JSON.stringify(arg)});const value=await response.json();if(!response.ok)throw Object.assign(Error(value.error||'Request failed'),{status:response.status});return value;}
 async function loadRecent(){const list=$('recentItems');list.textContent=t('loading');try{recentEntries=demo?[]:await rpc('getRecent');list.replaceChildren();if(!recentEntries.length)list.textContent=t('noRecent');recentEntries.forEach(p=>{const card=document.createElement('div');card.className='recent-card';const title=document.createElement('strong');title.textContent=t(p.type)+(p.category?' \xB7 '+(lang==='ar'?AR[CATS.indexOf(p.category)]:p.category):(p.equipmentType||p.item)?' \xB7 '+(p.equipmentType||p.item):'');const meta=document.createElement('small');const worker=config?.workers?.find(w=>w.id===p.worker);meta.textContent=[p.farm,p.date,p.round?t('round')+' '+p.round:'',worker?.name,p.amount!==undefined?p.amount+' MAD':''].filter(Boolean).join(' \xB7 ');const by=document.createElement('small');by.textContent=(lang==='ar'?'\u0623\u0636\u0627\u0641\u0647: ':'Added by: ')+p.createdByName+(p.updatedByName?' \xB7 '+(lang==='ar'?'\u0639\u062F\u0644\u0647: ':'Edited by: ')+p.updatedByName:'');card.append(title,meta,by);if(config?.permissions?.edit){const b=document.createElement('button');b.type='button';b.textContent=t('edit');b.onclick=()=>editRecent(p);card.append(b)}if(config?.permissions?.remove&&['expense','sale','mortality','equipment','workerBonus','workerPayment'].includes(p.type)){const remove=document.createElement('button');remove.type='button';remove.textContent=lang==='ar'?'\u062D\u0630\u0641':'Remove';remove.onclick=async()=>{if(!confirm(lang==='ar'?'\u0646\u0642\u0644 \u0627\u0644\u062A\u0633\u062C\u064A\u0644 \u0625\u0644\u0649 \u0627\u0644\u0645\u062D\u0630\u0648\u0641\u0627\u062A\u061F':'Move this record to deleted records?'))return;try{await rpc('removeEntry',{id:p.id,type:p.type,expectedRevision:p.expectedRevision});await loadRecent()}catch(e){$('error').textContent=e.message}};card.append(remove)}list.append(card)})}catch(e){list.textContent=String(e.message||e)}}
 function editRecent(p){editing={...p};group=Object.keys(GROUPS).find(k=>GROUPS[k].includes(p.type));type=p.type;$('fields').replaceChildren();render();$('farm').value=p.farm;rounds(String(p.round||''));workerChoices(p.worker);Object.keys(p).forEach(k=>{if($(k)&&['INPUT','SELECT','TEXTAREA'].includes($(k).tagName))$(k).value=p[k]??''});if(type==='expense'&&p.category==='Worker bonus')$('category').append(option('Worker bonus',lang==='ar'?'\u0645\u0643\u0627\u0641\u0623\u0629 \u0627\u0644\u0639\u0645\u0627\u0644 (\u0633\u062C\u0644 \u0633\u0627\u0628\u0642)':'Worker bonus (legacy record)'));if(type==='expense'&&p.category?.startsWith('Feed')){$('category').value='Feed';$('feedStage').value=p.category;}if(type==='expense')categoryState();$('notes').closest('details').open=!!p.notes;$('status').textContent=t('editing');$('entryPanel').scrollIntoView({block:'start',behavior:'smooth'});}
 function editingUI(){ $('entryPanel').classList.toggle('hidden',group==='recent');$('historyPanel').classList.toggle('hidden',group!=='recent');$('editingBanner').classList.toggle('hidden',!editing);$('save').textContent=t(editing?'saveChanges':'save');$('farm').disabled=!!editing;}
 const baseRender=render;render=function(){if(editing&&type!==editing.type)editing=null;baseRender();editingUI();if(group==='recent')loadRecent();$('entryPanel').classList.toggle('hidden',['recent','admin','reportView'].includes(group));$('adminPanel').classList.toggle('hidden',group!=='admin');$('reportPanel').classList.toggle('hidden',group!=='reportView');if(group==='admin')loadMembers();if(group==='reportView')reportChoices();renderExpenseBrief();$('save').disabled=busy||!config?.connected||!(editing?config?.permissions?.edit:config?.permissions?.add);$('identity').textContent=config?.user?config.user.name+' \xB7 '+config.user.email:''};
 $('refreshRecent').onclick=loadRecent;$('cancelEdit').onclick=()=>{editing=null;$('notes').value='';$('fields').replaceChildren();group='recent';render();loadRecent()};
 async function load(){try{config=demo?{farms:[{name:'Demo farm / \u0645\u0632\u0631\u0639\u0629 \u062A\u062C\u0631\u064A\u0628\u064A\u0629'}],rounds:[{farm:'Demo farm / \u0645\u0632\u0631\u0639\u0629 \u062A\u062C\u0631\u064A\u0628\u064A\u0629',number:1,start:'2026-10-01',end:''}],categories:CATS,sheetUrl:'#'}:await rpc('getConfig');if(config.user){const nextKey='tiznit.queue.'+config.user.email;if(key!==nextKey){key=nextKey;queue=read(key,[]);}}if(config.user?.admin)GROUPS.admin=[];else delete GROUPS.admin;if(!config.connected)$('setup').textContent='\u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062C\u062F\u0648\u0644 Google \u0644\u0645 \u064A\u0643\u062A\u0645\u0644 \u0628\u0639\u062F / Google Sheet connection pending';$('sheet').href=config.sheetUrl;$('report').href='#report';$('reportSettings').href='#report';$('sheet').classList.toggle('hidden',!config.user?.admin||!config.sheetUrl);render();if(!config.connected){$('setup').classList.remove('hidden');$('setup').textContent='\u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062C\u062F\u0648\u0644 Google \u0644\u0645 \u064A\u0643\u062A\u0645\u0644 \u0628\u0639\u062F / Google Sheet connection pending';}}catch(e){$('status').textContent=t('fail');}}
-async function sync(){if(busy||demo)return;busy=true;$('save').disabled=true;queueView();let failed=false;try{while(queue.length){await rpc('saveEntry',queue[0]);queue.shift();persist();}await load();$('status').textContent=t('saved');}catch(e){failed=true;$('error').textContent=String(e.message||e);$('status').textContent=t('queued');}finally{busy=false;$('save').disabled=!config?.connected||!(editing?config?.permissions?.edit:config?.permissions?.add);queueView();}return !failed;}
+async function sync(ev){if(busy||demo)return;busy=true;$('save').disabled=true;if(ev&&ev.type==='click'){queue.forEach(p=>delete p.rejected);persist()}queueView();let failed=false;try{for(const p of queue.slice()){if(p.rejected)continue;try{await rpc('saveEntry',p);queue=queue.filter(x=>x!==p);persist();}catch(err){if(err.status!==400&&err.status!==403)throw err;p.rejected=String(err.message||err);persist();failed=true;$('error').textContent=p.rejected;}}await load();if(!failed)$('status').textContent=t('saved');}catch(e){failed=true;$('error').textContent=String(e.message||e);$('status').textContent=t('queued');}finally{busy=false;$('save').disabled=!config?.connected||!(editing?config?.permissions?.edit:config?.permissions?.add);queueView();}return !failed;}
 $('entry').onsubmit=async e=>{e.preventDefault();if(busy)return;const p={requestId:crypto.randomUUID(),id:editing?editing.id:crypto.randomUUID(),type,farm:$('farm').value,round:$('round').value,notes:$('notes').value};$('fields').querySelectorAll('input,select').forEach(i=>{if(!i.disabled)p[i.id]=i.value});if(type==='expense'&&!['Chicks','Feed'].includes(p.category))p.quantity='';if(type==='workerStop'){const next=new Date(p.date+'T00:00:00Z');next.setUTCDate(next.getUTCDate()+1);p.date=next.toISOString().slice(0,10);p.type='workerPay';p.dailyPay=0;p.payScope='onward';p.notes=(lang==='ar'?'\u0625\u064A\u0642\u0627\u0641 \u0627\u0644\u0623\u062C\u0631\u0629 \u0628\u0639\u062F \u0622\u062E\u0631 \u064A\u0648\u0645 \u0645\u062F\u0641\u0648\u0639':'Wages stopped after last paid day')+(p.notes?' \xB7 '+p.notes:'');}if(type==='expense'&&p.category==='Feed')p.category=p.feedStage;if(editing){if(!navigator.onLine||demo){$('error').textContent=t('editOffline');return}p.edit=true;p.expectedRevision=editing.expectedRevision;busy=true;$('save').disabled=true;try{await rpc('saveEntry',p);editing=null;$('notes').value='';$('fields').replaceChildren();await load();$('status').textContent=t('saved')}catch(e){$('error').textContent=String(e.message||e)}finally{busy=false;$('save').disabled=!config?.connected||!(editing?config?.permissions?.edit:config?.permissions?.add)}return}queue.push(p);try{persist()}catch(e){queue.pop();$('error').textContent=String(e);return} $('notes').value='';$('error').textContent='';$('status').textContent=t('queued');if(navigator.onLine&&!demo)await sync();};
 $('language').onclick=()=>{lang=lang==='ar'?'en':'ar';try{storage.setItem('broiler.lang',lang)}catch{};render()};$('farm').onchange=()=>{rounds();workerChoices()};$('sync').onclick=sync;window.addEventListener('online',sync);config=null;render();
 const permissionLabels={view:'\u0627\u0644\u0645\u0634\u0627\u0647\u062F\u0629 / View',add:'\u0627\u0644\u0625\u0636\u0627\u0641\u0629 / Add',edit:'\u0627\u0644\u062A\u0639\u062F\u064A\u0644 / Edit',remove:'\u0627\u0644\u062D\u0630\u0641 / Remove'};
@@ -1933,10 +1947,34 @@ async function commitJournal(env, journal) {
   await env.DB.batch(statements);
 }
 __name(commitJournal, "commitJournal");
+// Errors that will happen again however often the same write is retried.
+// A journal entry that hits one is marked failed, so it cannot block every
+// later write; anything else stays pending and is retried before the next write.
+var PERMANENT_ERRORS = /* @__PURE__ */ new Set(["SHEET_REQUEST_FAILED", "INVALID_FRESH_WRITE_RANGE", "LEGACY_SUMMARY_WRITE_BLOCKED"]);
+var TRANSIENT_ERRORS = /* @__PURE__ */ new Set(["GOOGLE_RATE_LIMIT", "GOOGLE_UNAVAILABLE", "GOOGLE_AUTH_FAILED", "SHEET_ACCESS_REQUIRED"]);
+async function commitOrFail(env, journal) {
+  try {
+    await commitJournal(env, journal);
+  } catch (e) {
+    if (!PERMANENT_ERRORS.has(String(e.message))) throw e;
+    await env.DB.prepare("UPDATE requests SET state='failed' WHERE id=? AND state='pending'").bind(journal.id).run();
+    return e;
+  }
+}
+__name(commitOrFail, "commitOrFail");
 async function recoverPending(env) {
   const rows = (await env.DB.prepare("SELECT * FROM requests WHERE state='pending' ORDER BY at").all()).results;
-  for (const row of rows) await commitJournal(env, row);
+  for (const row of rows) await commitOrFail(env, row);
 }
+// A request that failed for good may be sent again once its cause is fixed,
+// so it does not count as already done.
+async function priorRequest(db, id) {
+  const prior = await db.prepare("SELECT * FROM requests WHERE id=?").bind(id).first();
+  if (prior?.state !== "failed") return prior;
+  await db.prepare("DELETE FROM requests WHERE id=? AND state='failed'").bind(id).run();
+  return null;
+}
+__name(priorRequest, "priorRequest");
 __name(recoverPending, "recoverPending");
 async function journalId(body, operation) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(operation + "\n" + JSON.stringify(body)));
@@ -1946,7 +1984,8 @@ __name(journalId, "journalId");
 async function journalWrite(env, id, user, operation, writes, metadata) {
   const record = { id, actor: user.email, actor_name: user.name, operation, writes_json: JSON.stringify({ spreadsheetId: env.GOOGLE_SHEET_ID || SHEET, modelVersion: env.SHEET_MODEL_VERSION || "1", ranges: writes }), metadata_json: JSON.stringify(metadata), state: "pending", at: (/* @__PURE__ */ new Date()).toISOString() };
   await env.DB.prepare("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?)").bind(...Object.values(record)).run();
-  await commitJournal(env, record);
+  const failure = await commitOrFail(env, record);
+  if (failure) throw failure;
 }
 __name(journalWrite, "journalWrite");
 async function annotate(db, records) {
@@ -2076,7 +2115,7 @@ async function runApi(request, env, identity) {
       const user = actor(identity, members, "edit");
       if (body.kind !== "round" && !user.admin) throw Error("FORBIDDEN");
       await recoverPending(env);
-      const requestId = await journalId(body, "workspace-save"), prior = await env.DB.prepare("SELECT * FROM requests WHERE id=?").bind(requestId).first();
+      const requestId = await journalId(body, "workspace-save"), prior = await priorRequest(env.DB, requestId);
       if (prior) {
         if (prior.actor !== user.email) throw Error("RECORD_ACTOR_MISMATCH");
         return json({ ok: true, duplicate: true });
@@ -2108,7 +2147,7 @@ async function runApi(request, env, identity) {
       const user = actor(identity, members, "edit");
       if (!user.admin) throw Error("FORBIDDEN");
       await recoverPending(env);
-      const requestId = await journalId(body, "partners"), prior = await env.DB.prepare("SELECT * FROM requests WHERE id=?").bind(requestId).first();
+      const requestId = await journalId(body, "partners"), prior = await priorRequest(env.DB, requestId);
       if (prior) {
         if (prior.actor !== user.email) throw Error("RECORD_ACTOR_MISMATCH");
         return json({ ok: true, duplicate: true });
@@ -2155,7 +2194,7 @@ async function runApi(request, env, identity) {
       const user = actor(identity, members, body.edit || body.type === "workerName" || body.type === "farmSetup" || body.type === "arrival" || body.type === "close" ? "edit" : "add");
       await recoverPending(env);
       const requestId = await journalId(body, "save");
-      const prior = await env.DB.prepare("SELECT * FROM requests WHERE id=?").bind(requestId).first();
+      const prior = await priorRequest(env.DB, requestId);
       if (prior) {
         if (prior.actor !== user.email) throw Error("RECORD_ACTOR_MISMATCH");
         return json({ ok: true, duplicate: true });
@@ -2179,7 +2218,7 @@ async function runApi(request, env, identity) {
       const user = actor(identity, members, "remove");
       await recoverPending(env);
       const requestId = await journalId(body, "remove");
-      if (await env.DB.prepare("SELECT id FROM requests WHERE id=?").bind(requestId).first()) return json({ ok: true, duplicate: true });
+      if (await priorRequest(env.DB, requestId)) return json({ ok: true, duplicate: true });
       const raw = await loadSheet(env, schema, tabs), changed = /* @__PURE__ */ new Set(), core = createCore(raw, changed);
       const n = TYPES[body.type];
       if (!n || !["expense", "sale", "mortality", "equipment", "workerBonus", "workerPayment"].includes(body.type)) throw Error("CANNOT_REMOVE_THIS_TYPE");
@@ -2209,7 +2248,7 @@ async function runApi(request, env, identity) {
       if (!user.admin) throw Error("FORBIDDEN");
       await recoverPending(env);
       const requestId = await journalId(body, "restore");
-      if (await env.DB.prepare("SELECT id FROM requests WHERE id=?").bind(requestId).first()) return json({ ok: true, duplicate: true });
+      if (await priorRequest(env.DB, requestId)) return json({ ok: true, duplicate: true });
       const meta = await env.DB.prepare("SELECT * FROM metadata WHERE id=? AND deleted_at IS NOT NULL").bind(body.id).first();
       if (!meta) throw Error("RECORD_NOT_FOUND");
       const raw = await loadSheet(env, schema, tabs), changed = /* @__PURE__ */ new Set(), core = createCore(raw, changed);
@@ -2279,7 +2318,7 @@ var worker_bundle_default = { async fetch(request, env, ctx) {
     return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" } });
   } catch (e) {
     const message = String(e.message || e);
-    const status = ["FORBIDDEN", "OWNER_ACCESS_PROTECTED"].includes(message) ? 403 : message === "UNAUTHENTICATED" ? 401 : message === "BUSY_RETRY" ? 409 : message.includes("CONNECTION_REQUIRED") ? 503 : 400;
+    const status = ["FORBIDDEN", "OWNER_ACCESS_PROTECTED"].includes(message) ? 403 : message === "UNAUTHENTICATED" ? 401 : message === "BUSY_RETRY" ? 409 : message === "GOOGLE_RATE_LIMIT" ? 429 : message.includes("CONNECTION_REQUIRED") || TRANSIENT_ERRORS.has(message) ? 503 : 400;
     return json({ error: message }, status);
   }
 } };
