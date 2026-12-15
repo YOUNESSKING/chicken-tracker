@@ -1,0 +1,12 @@
+# Deploy config for the tiznit-tracker Worker.
+# Secrets (GOOGLE_SERVICE_ACCOUNT, FIREBASE_*) and plain vars set in the
+# Cloudflare dashboard are kept on deploy because of keep_vars below.
+name = "tiznit-tracker"
+main = "src/worker.js"
+compatibility_date = "2026-10-14"
+keep_vars = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tiznit-access-history"
+database_id = "24c30b4b-d2a6-4674-97e3-ec9332651103"
